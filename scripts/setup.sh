@@ -19,14 +19,23 @@ if [[ ! -f .env ]]; then
   sed -i "s|^MASTER_ENCRYPTION_KEY=.*|MASTER_ENCRYPTION_KEY=${master}|" .env
 fi
 
-if ! grep -qE '^GIGACHAT_AUTH_KEY=.+' .env; then
-  read -r -p "Ключ авторизации GigaChat (Enter — пропустить, работать офлайн): " key || true
+# Ключ GigaChat спрашиваем только если GigaChat реально выбран и ключа нет.
+# Выбранный вручную провайдер (anthropic, none, local) скрипт никогда не перезаписывает.
+llm=$(grep -E '^LLM_PROVIDER=' .env | tail -1 | cut -d= -f2- | tr -d '"[:space:]')
+emb=$(grep -E '^EMBEDDINGS_PROVIDER=' .env | tail -1 | cut -d= -f2- | tr -d '"[:space:]')
+if { [[ "$llm" == "gigachat" ]] || [[ "$emb" == "gigachat" ]]; } && ! grep -qE '^GIGACHAT_AUTH_KEY=.+' .env; then
+  read -r -p "Ключ авторизации GigaChat (Enter — пропустить): " key || true
   if [[ -n "${key:-}" ]]; then
     sed -i "s|^GIGACHAT_AUTH_KEY=.*|GIGACHAT_AUTH_KEY=${key}|" .env
   else
-    say "GigaChat не настроен: LLM_PROVIDER=none, EMBEDDINGS_PROVIDER=local (multilingual-e5-small на CPU)"
-    sed -i "s/^LLM_PROVIDER=.*/LLM_PROVIDER=none/; s/^EMBEDDINGS_PROVIDER=.*/EMBEDDINGS_PROVIDER=local/" .env
+    [[ "$llm" == "gigachat" ]] && sed -i "s/^LLM_PROVIDER=.*/LLM_PROVIDER=none/" .env && llm=none
+    [[ "$emb" == "gigachat" ]] && sed -i "s/^EMBEDDINGS_PROVIDER=.*/EMBEDDINGS_PROVIDER=local/" .env && emb=local
+    say "GigaChat пропущен: LLM_PROVIDER=${llm}, EMBEDDINGS_PROVIDER=${emb}. Для Claude: LLM_PROVIDER=anthropic + ANTHROPIC_API_KEY в .env"
   fi
+fi
+if [[ "$llm" == "anthropic" ]] && ! grep -qE '^ANTHROPIC_API_KEY=.+' .env; then
+  read -r -p "Ключ Anthropic (console.anthropic.com, Enter — пропустить): " akey || true
+  [[ -n "${akey:-}" ]] && sed -i "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${akey}|" .env
 fi
 
 mkdir -p certs
