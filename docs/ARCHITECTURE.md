@@ -51,7 +51,7 @@ flowchart TB
 | Каталог знаний и метаданные | PostgreSQL: sources, documents, versions, chunks, entities | `backend/app/models.py` |
 | Векторный индекс | pgvector в том же PostgreSQL (меньше движущихся частей на ноутбуке) | `backend/app/retrieval/vector.py` |
 | Полнотекстовый индекс | BM25 (Okapi) по разрешённым фрагментам | `backend/app/retrieval/bm25.py` |
-| Политика доступа | RBAC: роль × источник × действие, deny-by-default, агент ∩ пользователь, классификация документов | `backend/app/policy/` |
+| Политика доступа | RBAC: роль доступа × источник → потолок классификации, deny-by-default, агент берёт права пользователя | `backend/app/policy/` |
 | Retrieval API | REST `/api/v1/*`, гибрид BM25 + вектор, слияние RRF, rerank | `backend/app/api/`, `backend/app/retrieval/hybrid.py` |
 | Агенты / MCP-клиенты | демо-чат, любой HTTP-агент, MCP-клиенты через `/mcp` (Streamable HTTP) | `frontend/`, `backend/app/api/mcp.py` |
 | Мониторинг (сквозной) | события аудита в БД + агрегаты для дашборда + `/metrics` (Prometheus) | `backend/app/audit/` |
@@ -108,19 +108,21 @@ erDiagram
 Принципы: **deny by default**, минимальные привилегии, проверка **в момент запроса**, каждое решение — в аудит.
 
 - **Действия над содержимым** (в разрезе источника): `search`, `read`, `answer`.
-- **Административные действия** (глобальные): `manage_sources`, `manage_policies`, `manage_masking`, `view_audit`.
+- **Административные действия** (глобальные): `manage_sources`, `manage_users`, `manage_policies`, `manage_masking`, `view_catalog`, `view_audit`.
 - **Классификация**: grant содержит `max_classification`; документ `confidential` не виден роли с потолком `internal`.
-- **Агент от имени пользователя**: агент передаёт `X-On-Behalf-Of: <user>`. Эффективные права = права агента ∩ права пользователя. Агент без пользователя работает только в своих правах.
+- **Агент — не роль**: агент аутентифицируется ключом и передаёт `X-On-Behalf-Of: <user>`; эффективные права = права пользователя к содержимому (без админ-прав). Без пользователя агент не видит ничего. Веб-чат — встроенный агент `web-console` от имени вошедшего в консоль.
+- **Вход в консоль**: `POST /api/v1/auth/login` (логин/пароль, PBKDF2) → подписанный HMAC токен сессии на 12 ч; меню UI строится по административным правам, сервер проверяет каждый запрос.
 - Фильтр прав применяется **внутри retrieval** (до ранжирования), а не постфильтром ответа: закрытый фрагмент не попадает ни в топ, ни в LLM.
 
 | Роль | Источники (содержимое) | Админ-действия |
 |---|---|---|
-| platform_admin | — (только через отдельную роль) | manage_sources, manage_policies |
-| security_officer | — | manage_masking, manage_policies, view_audit |
-| knowledge_owner | read/search по своим источникам | manage_sources (своих), view_audit |
-| agent | search/read/answer по выданным источникам | — |
-| user (employee) | search/read/answer по публичным источникам, `max=internal` | — |
-| engineer (пример) | + GitHub и инженерные документы, `max=confidential` | — |
+| platform_admin | — (только через отдельную роль доступа) | manage_sources, manage_users, manage_policies, manage_masking, view_catalog, view_audit |
+| security_officer | — (знания не меняет) | manage_masking, manage_policies, view_audit |
+| knowledge_owner | — (через роль доступа) | manage_sources, view_catalog, view_audit |
+| user | через роли доступа | — (чат через агента) |
+| employee (роль доступа) | Wiki и загруженные файлы, `max=internal` | — |
+| engineer (роль доступа) | все источники, `max=confidential` | — |
+| агент | не роль: права пользователя из `X-On-Behalf-Of` | — |
 
 ## 6. Обфускация (два рубежа)
 
@@ -144,7 +146,7 @@ sequenceDiagram
   participant G as GigaChat
   participant L as Audit
   A->>H: POST /answer (X-API-Key, X-On-Behalf-Of, question)
-  H->>P: эффективные права (агент ∩ пользователь)
+  H->>P: эффективные права (права пользователя)
   P-->>L: policy_decision allow/deny + правило
   H->>M: маскировать вопрос (output)
   H->>R: hybrid(BM25 + vector) по разрешённым источникам → RRF → rerank

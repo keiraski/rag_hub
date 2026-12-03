@@ -14,6 +14,7 @@ from ..models import Document, Source
 from ..policy import CLASSIFICATIONS, CONTENT_ACTIONS
 from ..rag.answer import generate
 from ..retrieval.hybrid import hit_to_dict, hybrid_search
+from .auth import persona_of
 from .deps import RequestContext, get_context
 from .schemas import (
     AnswerRequest,
@@ -47,7 +48,9 @@ def me(ctx: RequestContext = Depends(get_context), db: Session = Depends(get_db)
             entry = sources.setdefault(sid, {"source_id": sid, "name": names.get(sid), "actions": [],
                                              "max_classification": CLASSIFICATIONS[lvl]})
             entry["actions"].append(action)
+    persona, label = persona_of([r.name for r in ctx.principal.roles]) if ctx.principal.kind == "user"         else ("agent", "Агент")
     return {"principal": ctx.principal_name, "kind": ctx.principal.kind, "agent": ctx.agent, "user": ctx.user,
+            "display_name": ctx.principal.display_name, "persona": persona, "persona_label": label,
             "roles": ctx.perms.roles, "admin_actions": sorted(ctx.perms.admin_actions),
             "sources": list(sources.values())}
 

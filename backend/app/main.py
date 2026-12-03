@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-from .api import admin, agent, mcp
+from .api import admin, agent, auth, mcp
 from .config import get_settings
 from .db import SessionLocal, init_db
 from .seed import bootstrap, seed_demo
@@ -28,8 +28,9 @@ app = FastAPI(
     title="RAG Hub API",
     version="0.1.0",
     description=(
-        "Единый слой знаний для ИИ-агентов. Аутентификация — заголовок `X-API-Key`; агент может действовать "
-        "от имени пользователя через `X-On-Behalf-Of` (эффективные права = агент ∩ пользователь). "
+        "Единый слой знаний для ИИ-агентов. Аутентификация — заголовок `X-API-Key` (ключ агента) или токен сессии "
+        "консоли (`POST /api/v1/auth/login`). Агент не имеет собственных прав: он действует от имени пользователя "
+        "через `X-On-Behalf-Of` и получает ровно его права к содержимому. "
         "Все ответы проходят ролевую политику (deny-by-default) и маскирование чувствительных данных."
     ),
     lifespan=lifespan,
@@ -42,6 +43,7 @@ app.add_middleware(
 )
 app.include_router(agent.router)
 app.include_router(admin.router)
+app.include_router(auth.router)
 app.include_router(mcp.router)
 
 

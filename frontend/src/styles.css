@@ -333,3 +333,30 @@ mark.hit { background: var(--hit); color: inherit; border-radius: 3px; outline: 
   .sidebar { position: static; height: auto; }
   .chat-layout, .catalog, .masking { grid-template-columns: 1fr; height: auto; }
 }
+
+/* ---------- вход и персоны ---------- */
+.login-page { min-height: 100vh; display: grid; place-items: start center; padding: 48px 16px; background: var(--page); }
+.login-box { width: min(560px, 100%); display: flex; flex-direction: column; gap: 16px; }
+.login-brand { padding: 0 4px; }
+.login-box h2, .login-box h3 { margin: 0; }
+.persona-list { display: flex; flex-direction: column; gap: 6px; }
+.persona-card { display: flex; gap: 10px; align-items: center; text-align: left; border: 1px solid var(--line); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 10px; cursor: pointer; font: inherit; }
+.persona-card b, .persona-card .small { display: block; }
+.persona-card:hover { border-color: var(--accent); background: var(--accent-soft); }
+.persona-card:disabled { opacity: .6; cursor: progress; }
+.whoami { display: flex; gap: 8px; align-items: center; }
+.whoami b, .whoami .small { display: block; line-height: 1.25; }
+.level-select { width: 100%; min-width: 150px; }
+.access th:first-child { min-width: 220px; font-weight: 600; }
+.access thead th { white-space: nowrap; }
+.role-desc { font-weight: 400; max-width: 260px; }
+.nowrap { white-space: nowrap; }
+.level-select.lvl-none { color: var(--ink-2); }
+.access td, .access th { vertical-align: middle; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 4px; flex-wrap: wrap; }
+.tabs button { border: 0; background: transparent; color: var(--ink-2); padding: 8px 12px; border-bottom: 2px solid transparent; cursor: pointer; font: inherit; }
+.tabs button.on { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.persona-pick { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 6px; }
+.persona-pick label { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 8px; cursor: pointer; }
+.persona-pick label.on { border-color: var(--accent); background: var(--accent-soft); }
+.persona-pick .small { display: block; }

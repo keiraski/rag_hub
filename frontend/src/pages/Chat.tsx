@@ -3,12 +3,6 @@ import { call, CLASS_LABEL } from "../api";
 import { useSettings } from "../App";
 import { Badge, Btn, ClassBadge, ErrorBox, MaskedText, StatusBadge } from "../ui";
 
-const DEFAULT_USERS = [
-  { name: "ivan.petrov", display_name: "Иван Петров (поддержка)", roles: ["employee"] },
-  { name: "maria.ivanova", display_name: "Мария Иванова (разработка)", roles: ["engineer"] },
-  { name: "guest", display_name: "Гость без ролей", roles: [] },
-];
-
 const SUGGESTIONS = [
   "За сколько дней подавать заявку на отпуск?",
   "Какие суточные в командировке в Москве?",
@@ -159,9 +153,7 @@ function SearchBlock({ msg }: { msg: Msg }) {
 }
 
 export default function ChatPage() {
-  const { settings, key } = useSettings();
-  const [users, setUsers] = useState<any[]>(DEFAULT_USERS);
-  const [user, setUser] = useState<string>("ivan.petrov");
+  const { session, key, logout } = useSettings();
   const [me, setMe] = useState<any>(null);
   const [meErr, setMeErr] = useState<any>(null);
   const [mode, setMode] = useState<"answer" | "search">("answer");
@@ -169,25 +161,12 @@ export default function ChatPage() {
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [busy, setBusy] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+  const user = session.name;
+  const who = session.display_name || session.name;
 
   useEffect(() => {
-    call("/api/v1/admin/principals", { key })
-      .then((ps: any[]) => {
-        const us = ps.filter(
-          (p) => p.kind === "user" && p.active && !p.roles.some((r: string) => ["platform_admin", "security_officer", "knowledge_owner"].includes(r)),
-        );
-        if (us.length) setUsers(us);
-      })
-      .catch(() => {});
+    call("/api/v1/me", { key }).then(setMe).catch(setMeErr);
   }, [key]);
-
-  useEffect(() => {
-    setMe(null);
-    setMeErr(null);
-    call("/api/v1/me", { key: settings.agentKey, onBehalf: user || undefined })
-      .then(setMe)
-      .catch(setMeErr);
-  }, [user, settings.agentKey]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -203,8 +182,8 @@ export default function ChatPage() {
     try {
       const res =
         mode === "answer"
-          ? await call("/api/v1/answer", { key: settings.agentKey, onBehalf: user || undefined, body: { question } })
-          : await call("/api/v1/search", { key: settings.agentKey, onBehalf: user || undefined, body: { query: question, top_k: 6 } });
+          ? await call("/api/v1/answer", { key, body: { question } })
+          : await call("/api/v1/search", { key, body: { query: question, top_k: 6 } });
       setMsgs((m) => m.map((x) => (x.id === id ? { ...x, res } : x)));
     } catch (error) {
       setMsgs((m) => m.map((x) => (x.id === id ? { ...x, error } : x)));
@@ -214,50 +193,44 @@ export default function ChatPage() {
   };
 
   const feedback = async (msg: Msg, useful: boolean) => {
-    await call("/api/v1/feedback", {
-      key: settings.agentKey,
-      onBehalf: msg.user || undefined,
-      body: { request_id: msg.res.request_id, useful },
-    }).catch(() => {});
+    await call("/api/v1/feedback", { key, body: { request_id: msg.res.request_id, useful } }).catch(() => {});
     setMsgs((m) => m.map((x) => (x.id === msg.id ? { ...x, feedback: useful } : x)));
   };
-
-  const userLabel = (name: string) => users.find((u) => u.name === name)?.display_name || name || "без пользователя (права агента)";
 
   return (
     <div className="chat-layout">
       <aside className="chat-side stack">
         <div className="card">
-          <h3>От чьего имени спрашиваем</h3>
-          <p className="muted small">Агент assistant-bot действует от имени пользователя: права = агент ∩ пользователь.</p>
-          <div className="user-list">
-            {users.map((u) => (
-              <button key={u.name} className={`user-card ${user === u.name ? "is-active" : ""}`} onClick={() => setUser(u.name)}>
-                <span className="avatar">{(u.display_name || u.name).slice(0, 1)}</span>
-                <span className="grow">
-                  <b>{u.display_name || u.name}</b>
-                  <span className="muted small mono">{u.name}</span>
-                </span>
-              </button>
-            ))}
-            <button className={`user-card ${user === "" ? "is-active" : ""}`} onClick={() => setUser("")}>
-              <span className="avatar">⚙</span>
-              <span className="grow">
-                <b>Без пользователя</b>
-                <span className="muted small">только права агента</span>
+          <h3>Вы спрашиваете как</h3>
+          <div className="user-card is-active">
+            <span className="avatar">{who.slice(0, 1)}</span>
+            <span className="grow">
+              <b>{who}</b>
+              <span className="muted small">
+                {session.persona_label} · <span className="mono">{session.name}</span>
               </span>
-            </button>
+            </span>
           </div>
+          <p className="muted small">
+            Агент <span className="mono">web-console</span> действует от вашего имени и получает ровно ваши права — своих прав у агента нет.
+          </p>
+          <Btn kind="ghost" small onClick={logout}>
+            Войти другим пользователем
+          </Btn>
         </div>
         <div className="card">
-          <h3>Эффективные права</h3>
+          <h3>Ваши права к знаниям</h3>
           {meErr && <ErrorBox error={meErr} />}
           {me && (
             <div className="stack gap-xs">
               {me.sources.length === 0 && (
                 <div className="alert alert-deny">
                   <strong>Нет доступа ни к одному источнику</strong>
-                  <span>deny-by-default: пока права явно не выданы, знания не видны.</span>
+                  <span>
+                    deny-by-default: {session.persona === "admin"
+                      ? "администратор получает содержимое только через отдельную роль доступа."
+                      : "пока роль доступа не назначена, знания не видны."}
+                  </span>
                 </div>
               )}
               {me.sources.map((s: any) => (
@@ -279,7 +252,7 @@ export default function ChatPage() {
             <div className="chat-empty">
               <h2>Спросите базу знаний</h2>
               <p className="muted">
-                Ответы строятся только по источникам, доступным выбранному пользователю, с цитатами. Чувствительные данные маскируются до
+                Ответы строятся только по источникам, доступным вам, с цитатами. Чувствительные данные маскируются до
                 отправки в LLM и до показа.
               </p>
               <div className="chips">
@@ -294,7 +267,7 @@ export default function ChatPage() {
           {msgs.map((m) => (
             <div key={m.id} className="turn">
               <div className="bubble bubble-user">
-                <span className="muted small">{userLabel(m.user)}</span>
+                <span className="muted small">{who}</span>
                 <div>{m.question}</div>
                 {m.res && (m.res.question ?? m.res.query) !== m.question && (
                   <div className="small">
@@ -324,7 +297,7 @@ export default function ChatPage() {
               Поиск
             </button>
           </div>
-          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder={`Вопрос от имени: ${userLabel(user)}`} aria-label="Вопрос" />
+          <input value={input} onChange={(e) => setInput(e.target.value)} placeholder="Ваш вопрос к базе знаний" aria-label="Вопрос" />
           <Btn kind="primary" type="submit" disabled={busy || !input.trim()}>
             {busy ? "…" : "Спросить"}
           </Btn>

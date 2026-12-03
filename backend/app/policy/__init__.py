@@ -8,10 +8,10 @@ from .engine import (
     RoleSpec,
     build_permissions,
     class_level,
-    intersect,
+    on_behalf,
 )
 
 __all__ = [
     "ADMIN_ACTIONS", "CLASSIFICATIONS", "CONTENT_ACTIONS", "Decision", "GrantSpec", "Permissions",
-    "RoleSpec", "build_permissions", "class_level", "intersect",
+    "RoleSpec", "build_permissions", "class_level", "on_behalf",
 ]

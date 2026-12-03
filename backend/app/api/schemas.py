@@ -117,6 +117,7 @@ class PrincipalIn(BaseModel):
     kind: str = Field(..., pattern="^(user|agent)$")
     display_name: str | None = None
     roles: list[str] = Field(default_factory=list)
+    password: str | None = Field(None, min_length=6, max_length=256, description="пароль входа в консоль (люди)")
     issue_key: bool = False
 
 
@@ -124,6 +125,14 @@ class PrincipalPatch(BaseModel):
     display_name: str | None = None
     roles: list[str] | None = None
     active: bool | None = None
+    password: str | None = Field(None, min_length=6, max_length=256)
+
+
+class AccessCellIn(BaseModel):
+    role_id: str
+    source_id: str
+    level: str | None = Field(None, pattern="^(public|internal|confidential|secret)$",
+                              description="потолок классификации; null — нет доступа")
 
 
 class PolicyCheckIn(BaseModel):

@@ -29,11 +29,13 @@ from ..models import (
     SyncJob,
     principal_roles,
 )
-from ..policy import ADMIN_ACTIONS, CLASSIFICATIONS, CONTENT_ACTIONS, intersect
+from ..policy import ADMIN_ACTIONS, CLASSIFICATIONS, CONTENT_ACTIONS, Permissions, on_behalf
 from ..policy.service import load_permissions
-from ..security import issue_api_key
+from ..security import hash_password, issue_api_key
+from .auth import persona_of
 from .deps import RequestContext, require
 from .schemas import (
+    AccessCellIn,
     GrantIn,
     PolicyCheckIn,
     PreviewIn,
@@ -314,8 +316,13 @@ def delete_grant(grant_id: str, ctx: RequestContext = Depends(require("manage_po
 
 def _principal_dict(db: Session, p: Principal) -> dict:
     keys = db.scalars(select(ApiKey).where(ApiKey.principal_id == p.id)).all()
+    persona, label = persona_of([r.name for r in p.roles])
     return {"id": p.id, "name": p.name, "kind": p.kind, "display_name": p.display_name, "active": p.active,
             "roles": [r.name for r in p.roles],
+            "persona": persona if p.kind == "user" else "agent",
+            "persona_label": label if p.kind == "user" else "Агент",
+            "access_roles": [r.name for r in p.roles if not r.is_system],
+            "has_password": bool(p.password_hash),
             "keys": [{"id": k.id, "prefix": k.prefix, "revoked": k.revoked, "last_used_at": k.last_used_at}
                      for k in keys]}
 
@@ -328,18 +335,34 @@ def _roles_by_name(db: Session, names: list[str]) -> list[Role]:
     return list(found)
 
 
+def _active_admins(db: Session) -> list[Principal]:
+    return [p for p in db.scalars(select(Principal).where(Principal.active.is_(True)))
+            if any(r.name == "platform_admin" for r in p.roles)]
+
+
+def _guard_last_admin(db: Session, p: Principal, *, removing: bool) -> None:
+    admins = _active_admins(db)
+    if removing and p in admins and len(admins) == 1:
+        raise HTTPException(400, detail="нельзя убрать последнего активного администратора платформы")
+
+
 @router.get("/principals")
-def principals(ctx: RequestContext = Depends(require("manage_policies", "view_audit")), db: Session = Depends(get_db)):
+def principals(ctx: RequestContext = Depends(require("manage_users", "manage_policies", "view_audit")),
+               db: Session = Depends(get_db)):
     return [_principal_dict(db, p) for p in db.scalars(select(Principal).order_by(Principal.kind, Principal.name))]
 
 
 @router.post("/principals", status_code=201)
-def create_principal(body: PrincipalIn, ctx: RequestContext = Depends(require("manage_policies")),
+def create_principal(body: PrincipalIn, ctx: RequestContext = Depends(require("manage_users")),
                      db: Session = Depends(get_db)):
     if db.scalar(select(Principal).where(Principal.name == body.name)):
-        raise HTTPException(409, detail="принципал уже существует")
+        raise HTTPException(409, detail="пользователь или агент с таким именем уже существует")
+    if body.kind == "agent" and body.roles:
+        raise HTTPException(422, detail="агенту роли не назначаются: он получает права пользователя (X-On-Behalf-Of)")
     p = Principal(name=body.name, kind=body.kind, display_name=body.display_name)
     p.roles = _roles_by_name(db, body.roles)
+    if body.password and body.kind == "user":
+        p.password_hash = hash_password(body.password)
     db.add(p)
     db.commit()
     out = _principal_dict(db, p)
@@ -349,27 +372,51 @@ def create_principal(body: PrincipalIn, ctx: RequestContext = Depends(require("m
 
 
 @router.patch("/principals/{principal_id}")
-def patch_principal(principal_id: str, body: PrincipalPatch, ctx: RequestContext = Depends(require("manage_policies")),
+def patch_principal(principal_id: str, body: PrincipalPatch, ctx: RequestContext = Depends(require("manage_users")),
                     db: Session = Depends(get_db)):
-    p = db.get(Principal, principal_id) or _404("принципал")
+    p = db.get(Principal, principal_id) or _404("пользователь")
     if body.roles is not None:
+        if p.kind == "agent" and body.roles:
+            raise HTTPException(422, detail="агенту роли не назначаются: он получает права пользователя")
+        _guard_last_admin(db, p, removing="platform_admin" not in body.roles)
         p.roles = _roles_by_name(db, body.roles)
     if body.display_name is not None:
         p.display_name = body.display_name
     if body.active is not None:
+        if not body.active:
+            if p.id == ctx.principal.id:
+                raise HTTPException(400, detail="нельзя заблокировать самого себя")
+            _guard_last_admin(db, p, removing=True)
         p.active = body.active
+    if body.password is not None:
+        if p.kind != "user":
+            raise HTTPException(422, detail="пароль задаётся только пользователям")
+        p.password_hash = hash_password(body.password)  # старые сессии пользователя становятся недействительны
     db.commit()
     return _principal_dict(db, p)
 
 
+@router.delete("/principals/{principal_id}")
+def delete_principal(principal_id: str, ctx: RequestContext = Depends(require("manage_users")),
+                     db: Session = Depends(get_db)):
+    p = db.get(Principal, principal_id) or _404("пользователь")
+    if p.id == ctx.principal.id:
+        raise HTTPException(400, detail="нельзя удалить самого себя")
+    _guard_last_admin(db, p, removing=True)
+    db.execute(delete(ApiKey).where(ApiKey.principal_id == p.id))
+    db.delete(p)
+    db.commit()
+    return {"ok": True}
+
+
 @router.post("/principals/{principal_id}/keys", status_code=201)
-def new_key(principal_id: str, ctx: RequestContext = Depends(require("manage_policies")), db: Session = Depends(get_db)):
+def new_key(principal_id: str, ctx: RequestContext = Depends(require("manage_users")), db: Session = Depends(get_db)):
     p = db.get(Principal, principal_id) or _404("принципал")
     return {"api_key": issue_api_key(db, p), "note": "ключ показывается один раз"}
 
 
 @router.delete("/keys/{key_id}")
-def revoke_key(key_id: str, ctx: RequestContext = Depends(require("manage_policies")), db: Session = Depends(get_db)):
+def revoke_key(key_id: str, ctx: RequestContext = Depends(require("manage_users")), db: Session = Depends(get_db)):
     k = db.get(ApiKey, key_id) or _404("ключ")
     k.revoked = True
     db.commit()
@@ -377,7 +424,7 @@ def revoke_key(key_id: str, ctx: RequestContext = Depends(require("manage_polici
 
 
 @router.get("/policy/matrix")
-def policy_matrix(ctx: RequestContext = Depends(require("manage_policies", "view_audit")),
+def policy_matrix(ctx: RequestContext = Depends(require("manage_policies", "manage_users", "view_audit")),
                   db: Session = Depends(get_db)):
     sources = db.scalars(select(Source).order_by(Source.name)).all()
     out = []
@@ -397,14 +444,72 @@ def policy_matrix(ctx: RequestContext = Depends(require("manage_policies", "view
             "actions": list(CONTENT_ACTIONS), "classifications": list(CLASSIFICATIONS), "roles": out}
 
 
+def _access_levels(r: Role, source_ids: list[str]) -> dict[str, str | None]:
+    """Упрощённое представление: уровень на источник, если роль даёт поиск/чтение/ответ (полный доступ)."""
+    out: dict[str, str | None] = {}
+    for sid in source_ids:
+        best = None
+        for g in r.grants:
+            if g.source_id in (None, sid) and set(CONTENT_ACTIONS) <= set(g.actions or []):
+                if best is None or CLASSIFICATIONS.index(g.max_classification) > CLASSIFICATIONS.index(best):
+                    best = g.max_classification
+        out[sid] = best
+    return out
+
+
+@router.get("/policy/access", summary="Простая матрица: роль доступа × источник → потолок классификации")
+def access_matrix(ctx: RequestContext = Depends(require("manage_policies", "manage_users", "view_audit")),
+                  db: Session = Depends(get_db)):
+    sources = db.scalars(select(Source).order_by(Source.name)).all()
+    sids = [s.id for s in sources]
+    members: dict[str, list[str]] = {}
+    for p in db.scalars(select(Principal).where(Principal.kind == "user")):
+        for r in p.roles:
+            members.setdefault(r.id, []).append(p.name)
+    roles = [{"id": r.id, "name": r.name, "description": r.description, "levels": _access_levels(r, sids),
+              "members": sorted(members.get(r.id, []))}
+             for r in db.scalars(select(Role).where(Role.is_system.is_(False)).order_by(Role.name))]
+    system = [{"id": r.id, "name": r.name, "description": r.description, "admin_actions": r.admin_actions,
+               "members": sorted(members.get(r.id, []))}
+              for r in db.scalars(select(Role).where(Role.is_system.is_(True)).order_by(Role.name))]
+    return {"sources": [{"id": s.id, "name": s.name, "type": s.type,
+                         "default_classification": s.default_classification} for s in sources],
+            "classifications": list(CLASSIFICATIONS), "roles": roles, "system_roles": system}
+
+
+@router.put("/policy/access", summary="Задать доступ роли к источнику (поиск+чтение+ответ до уровня)")
+def set_access(body: AccessCellIn, ctx: RequestContext = Depends(require("manage_policies")),
+               db: Session = Depends(get_db)):
+    r = db.get(Role, body.role_id) or _404("роль")
+    if r.is_system:
+        raise HTTPException(400, detail="системные роли не дают доступа к содержимому — используйте роль доступа")
+    db.get(Source, body.source_id) or _404("источник")
+    all_ids = list(db.scalars(select(Source.id)))
+    # глобальный грант (на все источники) раскладываем по источникам, чтобы менять одну клетку
+    for g in [g for g in r.grants if g.source_id is None]:
+        for sid in all_ids:
+            r.grants.append(Grant(source_id=sid, actions=list(g.actions), max_classification=g.max_classification))
+        r.grants.remove(g)
+    for g in [g for g in r.grants if g.source_id == body.source_id]:
+        r.grants.remove(g)
+    if body.level:
+        r.grants.append(Grant(source_id=body.source_id, actions=list(CONTENT_ACTIONS),
+                              max_classification=body.level))
+    db.commit()
+    log_event(db, "policy_change", ctx, action="set_access", source_id=body.source_id, decision="allow",
+              reason=f"роль {r.name}: {body.level or 'нет доступа'}", rule=f"role:{r.name}")
+    return {"role_id": r.id, "levels": _access_levels(r, all_ids)}
+
+
 @router.post("/policy/check")
-def policy_check(body: PolicyCheckIn, ctx: RequestContext = Depends(require("manage_policies", "view_audit")),
+def policy_check(body: PolicyCheckIn, ctx: RequestContext = Depends(require("manage_policies", "manage_users",
+                                                                              "view_audit")),
                  db: Session = Depends(get_db)):
     p = db.scalar(select(Principal).where(Principal.name == body.principal)) or _404("принципал")
-    perms = load_permissions(db, p)
+    perms = load_permissions(db, p) if p.kind == "user" else Permissions(principal=p.name, roles=[])
     if body.on_behalf_of:
         u = db.scalar(select(Principal).where(Principal.name == body.on_behalf_of)) or _404("пользователь")
-        perms = intersect(perms, load_permissions(db, u))
+        perms = on_behalf(p.name, load_permissions(db, u))
     names = dict(db.execute(select(Source.id, Source.name)).all())
     effective = [{"source_id": sid, "source": names.get(sid), "action": a, "max_classification": CLASSIFICATIONS[lvl]}
                  for a in CONTENT_ACTIONS for sid, lvl in perms.sources_for(a).items()]

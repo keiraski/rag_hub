@@ -151,6 +151,7 @@ class Principal(Base):
     name: Mapped[str] = mapped_column(String(128), unique=True)
     kind: Mapped[str] = mapped_column(String(16))  # user | agent
     display_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)  # только для входа людей в консоль
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 

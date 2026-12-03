@@ -38,3 +38,14 @@ def init_db() -> None:
         with engine.begin() as conn:
             conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(engine)
+    _add_missing_columns()
+
+
+def _add_missing_columns() -> None:
+    """Лёгкая миграция для уже созданных БД (без Alembic в MVP)."""
+    from sqlalchemy import inspect
+
+    cols = {c["name"] for c in inspect(engine).get_columns("principals")}
+    if "password_hash" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE principals ADD COLUMN password_hash TEXT"))

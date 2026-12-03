@@ -29,7 +29,7 @@ SERVER_INFO = {"name": "rag-hub", "title": "RAG Hub — корпоративна
 INSTRUCTIONS = (
     "RAG Hub — единый слой корпоративных знаний (Wiki/Notion, GitHub, файлы). "
     "Для ответа на вопрос используйте ask_knowledge (ответ с цитатами [n]); для сырых фрагментов — "
-    "search_knowledge; полный текст — get_document. Доступ ограничен ролью агента и пользователя "
+    "search_knowledge; полный текст — get_document. Доступ равен правам пользователя "
     "(X-On-Behalf-Of); чувствительные данные замаскированы ([EMAIL], ***, [TOKEN]) — не пытайтесь их восстановить."
 )
 
@@ -89,7 +89,7 @@ TOOLS: list[dict] = [
     {
         "name": "whoami",
         "title": "Мои права",
-        "description": "Принципал, роли и эффективные права (агент ∩ пользователь) для текущего подключения.",
+        "description": "Принципал, роли и эффективные права (агент получает права пользователя) для текущего подключения.",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": _RO,
     },
@@ -219,7 +219,7 @@ def mcp_endpoint(request: Request, payload: Any = Body(None), db: Session = Depe
     api_key = request.headers.get("x-api-key") or (auth[7:].strip() if auth.lower().startswith("bearer ") else None)
     try:
         ctx = get_context(request, db, api_key, request.headers.get("x-on-behalf-of"),
-                          request.headers.get("x-client-id") or "mcp")
+                          request.headers.get("x-client-id") or "mcp", None)
     except HTTPException as exc:
         return JSONResponse(_err(None, -32001, str(exc.detail)), status_code=exc.status_code,
                             headers={"WWW-Authenticate": 'Bearer realm="rag-hub"'} if exc.status_code == 401 else None)

@@ -1,4 +1,4 @@
-from app.policy import GrantSpec, RoleSpec, build_permissions, intersect
+from app.policy import GrantSpec, RoleSpec, build_permissions, on_behalf
 
 SRC = ["wiki", "eng", "gh"]
 
@@ -30,15 +30,15 @@ def test_wildcard_grant_and_max_of_roles():
     assert not p.check("read", "wiki", "confidential").allowed
 
 
-def test_agent_intersect_user():
-    agent = perms(RoleSpec("bot", grants=[GrantSpec(None, ["search", "read", "answer"], "confidential")]))
-    user = perms(RoleSpec("emp", grants=[GrantSpec("wiki", ["search", "read", "answer"], "secret")]))
-    eff = intersect(agent, user)
+def test_agent_takes_user_rights():
+    """Агент — не роль: от имени пользователя получает ровно его права к содержимому и ни одного админ-права."""
+    user = perms(RoleSpec("emp", admin_actions=["view_audit"],
+                          grants=[GrantSpec("wiki", ["search", "read", "answer"], "secret")]))
+    eff = on_behalf("bot", user)
     assert set(eff.sources_for("read")) == {"wiki"}
-    assert eff.check("read", "wiki", "confidential").allowed
-    assert not eff.check("read", "wiki", "secret").allowed  # потолок агента
+    assert eff.check("read", "wiki", "secret").allowed
     assert not eff.check("read", "eng", "internal").allowed  # нет у пользователя
-    assert not eff.admin_actions
+    assert not eff.admin_actions and not eff.check("view_audit").allowed
 
 
 def test_admin_has_no_content_access():

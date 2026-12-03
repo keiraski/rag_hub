@@ -10,20 +10,23 @@ from .config import get_settings
 from .ingestion.pipeline import start_sync
 from .masking.presets import PRESETS
 from .models import ApiKey, Grant, MaskingRule, Principal, Role, Source
-from .security import hash_key, issue_api_key
+from .security import hash_key, hash_password, issue_api_key
 
 log = logging.getLogger("raghub.seed")
 
 SYSTEM_ROLES = {
-    "platform_admin": ("Администратор платформы: источники, агенты, роли, правила. Без доступа к содержимому.",
-                       ["manage_sources", "manage_policies", "manage_masking", "view_catalog", "view_audit"]),
-    "security_officer": ("ИБ-специалист: правила маскирования, политики, журнал аудита. Не меняет знания.",
+    "platform_admin": ("Администратор платформы: источники, агенты, пользователи, роли, правила. "
+                       "Содержимое знаний — только через отдельную роль доступа.",
+                       ["manage_sources", "manage_users", "manage_policies", "manage_masking", "view_catalog",
+                        "view_audit"]),
+    "security_officer": ("ИБ-специалист: правила маскирования, политики доступа, срабатывания и журнал аудита. "
+                         "Не меняет содержимое знаний.",
                          ["manage_masking", "manage_policies", "view_audit"]),
     "knowledge_owner": ("Владелец знаний: источники, каталог, качество индексации.",
                         ["manage_sources", "view_catalog", "view_audit"]),
-    "agent": ("Сервисный принципал агента: только поиск/чтение в рамках грантов.", []),
     "user": ("Пользователь: работает через агента в рамках своих прав.", []),
 }
+OBSOLETE_SYSTEM_ROLES = ("agent",)  # агент — не роль: он берёт права пользователя
 
 # демо-ключи: только для локального демо с синтетическими данными
 DEMO_KEYS = {
@@ -38,16 +41,21 @@ def _role(db: Session, name: str, description: str, admin_actions: list[str], sy
     if r is None:
         r = Role(name=name, description=description, admin_actions=admin_actions, is_system=system)
         db.add(r)
-        db.flush()
+    elif system:  # системные роли синхронизируются с кодом при каждом старте
+        r.description, r.admin_actions = description, admin_actions
+    db.flush()
     return r
 
 
-def _principal(db: Session, name: str, kind: str, display: str, roles: list[Role]) -> Principal:
+def _principal(db: Session, name: str, kind: str, display: str, roles: list[Role],
+               password: str | None = None) -> Principal:
     p = db.scalar(select(Principal).where(Principal.name == name))
     if p is None:
         p = Principal(name=name, kind=kind, display_name=display)
         db.add(p)
     p.roles = roles
+    if password and not p.password_hash:
+        p.password_hash = hash_password(password)
     db.flush()
     return p
 
@@ -60,7 +68,14 @@ def _ensure_key(db: Session, p: Principal, raw: str) -> None:
 def bootstrap(db: Session) -> None:
     s = get_settings()
     roles = {name: _role(db, name, d, a) for name, (d, a) in SYSTEM_ROLES.items()}
-    admin = _principal(db, "admin", "user", "Администратор платформы", [roles["platform_admin"]])
+    for name in OBSOLETE_SYSTEM_ROLES:
+        old = db.scalar(select(Role).where(Role.name == name, Role.is_system.is_(True)))
+        if old is not None:
+            db.delete(old)
+    admin = db.scalar(select(Principal).where(Principal.name == "admin"))
+    admin = _principal(db, "admin", "user", "Администратор платформы",
+                       admin.roles if admin and admin.roles else [roles["platform_admin"]],
+                       password=s.bootstrap_admin_password)
     db.commit()
     _ensure_key(db, admin, s.bootstrap_admin_key)
     if not db.scalar(select(MaskingRule).limit(1)):
@@ -73,8 +88,19 @@ def bootstrap(db: Session) -> None:
         db.commit()
 
 
+DEMO_USERS = ("ivan.petrov", "maria.ivanova", "guest", "secops", "owner")
+
+
+def _ensure_demo_passwords(db: Session) -> None:
+    for p in db.scalars(select(Principal).where(Principal.name.in_(DEMO_USERS))):
+        if not p.password_hash:
+            p.password_hash = hash_password(get_settings().demo_password)
+    db.commit()
+
+
 def seed_demo(db: Session, background: bool = True) -> None:
     if db.scalar(select(Source).where(Source.name == "Wiki компании")):
+        _ensure_demo_passwords(db)  # БД, засеянная до появления входа по паролю
         return
     s = get_settings()
     wiki = Source(name="Wiki компании", type="files", config={"path": "wiki"}, default_classification="internal")
@@ -91,23 +117,23 @@ def seed_demo(db: Session, background: bool = True) -> None:
     db.flush()
 
     sys_roles = {r.name: r for r in db.scalars(select(Role))}
+    full = ["search", "read", "answer"]
+    # роли доступа: строка матрицы «роль × источник → потолок классификации»
     employee = _role(db, "employee", "Сотрудник: wiki и загруженные файлы до уровня internal", [], system=False)
-    employee.grants = [Grant(source_id=wiki.id, actions=["search", "read", "answer"], max_classification="internal"),
-                       Grant(source_id=uploads.id, actions=["search", "read", "answer"], max_classification="internal")]
-    engineer = _role(db, "engineer", "Инженер: + инженерная документация и GitHub до confidential", [], system=False)
-    engineer.grants = [Grant(source_id=None, actions=["search", "read", "answer"], max_classification="confidential")]
-    assistant = _role(db, "assistant_agent", "Демо-ассистент: все источники до confidential", [], system=False)
-    assistant.grants = [Grant(source_id=None, actions=["search", "read", "answer"], max_classification="confidential")]
-    sys_roles["knowledge_owner"].grants = [
-        Grant(source_id=None, actions=["search", "read"], max_classification="secret")]
+    employee.grants = [Grant(source_id=src.id, actions=full, max_classification="internal")
+                       for src in (wiki, uploads)]
+    engineer = _role(db, "engineer", "Инженер: все источники до уровня confidential", [], system=False)
+    engineer.grants = [Grant(source_id=src.id, actions=full, max_classification="confidential")
+                       for src in sources]
     db.flush()
 
-    bot = _principal(db, "assistant-bot", "agent", "Демо-ассистент", [sys_roles["agent"], assistant])
-    _principal(db, "ivan.petrov", "user", "Иван Петров (поддержка)", [sys_roles["user"], employee])
-    _principal(db, "maria.ivanova", "user", "Мария Иванова (разработка)", [sys_roles["user"], engineer])
-    _principal(db, "guest", "user", "Гость без ролей", [])
-    secops = _principal(db, "secops", "user", "Офицер ИБ", [sys_roles["security_officer"]])
-    owner = _principal(db, "owner", "user", "Владелец знаний", [sys_roles["knowledge_owner"]])
+    pw = s.demo_password
+    bot = _principal(db, "assistant-bot", "agent", "Демо-ассистент (агент, права — от пользователя)", [])
+    _principal(db, "ivan.petrov", "user", "Иван Петров (поддержка)", [sys_roles["user"], employee], pw)
+    _principal(db, "maria.ivanova", "user", "Мария Иванова (разработка)", [sys_roles["user"], engineer], pw)
+    _principal(db, "guest", "user", "Гость без ролей доступа", [sys_roles["user"]], pw)
+    secops = _principal(db, "secops", "user", "Офицер ИБ", [sys_roles["security_officer"]], pw)
+    owner = _principal(db, "owner", "user", "Владелец знаний", [sys_roles["knowledge_owner"]], pw)
     db.commit()
     for p in (bot, secops, owner):
         _ensure_key(db, p, DEMO_KEYS[p.name])

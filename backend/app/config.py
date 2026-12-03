@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/raghub.db"
     hub_secret: str = "dev-secret-change-me"
     bootstrap_admin_key: str = "rh_admin_dev"
+    bootstrap_admin_password: str = "admin123"  # пароль входа в веб-консоль для admin
+    demo_password: str = "demo123"  # пароль демо-пользователей (только SEED_DEMO)
+    session_ttl_hours: int = 12
     seed_demo: bool = True
     demo_data_dir: str = "../demo_data"
     cors_origins: str = "*"

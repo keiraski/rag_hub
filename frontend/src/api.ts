@@ -37,6 +37,7 @@ export async function call<T = any>(path: string, opts: CallOpts = {}): Promise<
   } catch {
     data = text;
   }
+  if (r.status === 401 && opts.key?.startsWith("rhs_")) window.dispatchEvent(new Event("raghub:session-expired"));
   if (!r.ok) throw new ApiError(r.status, data?.detail ?? data ?? r.statusText);
   return data as T;
 }
@@ -63,56 +64,36 @@ export function useLoad<T = any>(fn: () => Promise<T>, deps: unknown[]) {
   return { data, error, loading, reload: load, setData };
 }
 
-// ---------- Профили консоли ----------
+// ---------- Сессия консоли ----------
 
-export type Profile = { id: string; label: string; hint: string };
-
-export const PROFILES: Profile[] = [
-  { id: "admin", label: "Администратор платформы", hint: "источники, роли, правила — без доступа к содержимому" },
-  { id: "secops", label: "ИБ-специалист", hint: "маскирование, политики, аудит" },
-  { id: "owner", label: "Владелец знаний", hint: "источники, каталог, качество индексации" },
-  { id: "custom", label: "Свой ключ", hint: "любой выданный API-ключ" },
-];
-
-export type Settings = {
-  profile: string;
-  adminKey: string;
-  customKey: string;
-  agentKey: string;
+export type Session = {
+  token: string;
+  expires_at: number;
+  name: string;
+  display_name?: string | null;
+  persona: "admin" | "secops" | "owner" | "user";
+  persona_label: string;
+  roles: string[];
+  admin_actions: string[];
 };
 
-const LS = "raghub.settings.v1";
-export const DEFAULT_SETTINGS: Settings = {
-  profile: "admin",
-  adminKey: "rh_admin_change_me",
-  customKey: "",
-  agentKey: "rh_demo_assistant",
-};
+const LS = "raghub.session.v1";
 
-export function loadSettings(): Settings {
+export function loadSession(): Session | null {
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(LS) || "{}") };
+    const s = JSON.parse(localStorage.getItem(LS) || "null") as Session | null;
+    return s && s.expires_at * 1000 > Date.now() ? s : null;
   } catch {
-    return DEFAULT_SETTINGS;
+    return null;
   }
 }
 
-export function saveSettings(s: Settings) {
-  localStorage.setItem(LS, JSON.stringify(s));
+export function saveSession(s: Session | null) {
+  if (s) localStorage.setItem(LS, JSON.stringify(s));
+  else localStorage.removeItem(LS);
 }
 
-export function consoleKey(s: Settings): string {
-  switch (s.profile) {
-    case "secops":
-      return "rh_demo_secops";
-    case "owner":
-      return "rh_demo_owner";
-    case "custom":
-      return s.customKey;
-    default:
-      return s.adminKey;
-  }
-}
+export const PERSONA_ICON: Record<string, string> = { admin: "🛠️", secops: "🛡️", owner: "📚", user: "👤", agent: "🤖" };
 
 export const CLASSIFICATIONS = ["public", "internal", "confidential", "secret"];
 export const CLASS_LABEL: Record<string, string> = {

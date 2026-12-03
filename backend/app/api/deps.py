@@ -1,4 +1,4 @@
-"""Аутентификация по API-ключу, контекст запроса и проверка административных прав."""
+"""Аутентификация по API-ключу или токену сессии консоли, контекст запроса и проверка административных прав."""
 from __future__ import annotations
 
 import uuid
@@ -12,9 +12,9 @@ from sqlalchemy.orm import Session
 from ..audit import log_event
 from ..db import get_db
 from ..models import ApiKey, Principal
-from ..policy import Permissions, intersect
+from ..policy import Permissions, on_behalf
 from ..policy.service import load_permissions
-from ..security import hash_key
+from ..security import SESSION_PREFIX, hash_key, session_principal_id, verify_session
 
 
 @dataclass
@@ -34,38 +34,60 @@ def _deny(db: Session, status: int, reason: str, request: Request, **fields) -> 
     return HTTPException(status, detail=reason)
 
 
+WEB_AGENT = "web-console"  # встроенный агент веб-консоли: действует от имени вошедшего пользователя
+
+
+def _authenticate(db: Session, raw: str) -> tuple[Principal | None, bool]:
+    """Возвращает (принципал, это_сессия_консоли)."""
+    if raw.startswith(SESSION_PREFIX):
+        parsed = session_principal_id(raw)
+        p = db.get(Principal, parsed[0]) if parsed else None
+        return (p if p is not None and verify_session(raw, p) else None), True
+    key = db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_key(raw), ApiKey.revoked.is_(False)))
+    if key is None:
+        return None, False
+    key.last_used_at = datetime.now(UTC)
+    db.commit()
+    return db.get(Principal, key.principal_id), False
+
+
 def get_context(
     request: Request,
     db: Session = Depends(get_db),
-    x_api_key: str | None = Header(default=None, description="API-ключ агента или пользователя"),
+    x_api_key: str | None = Header(default=None, description="API-ключ агента/пользователя или токен сессии консоли"),
     x_on_behalf_of: str | None = Header(default=None, description="Имя пользователя, от имени которого действует агент"),
     x_client_id: str | None = Header(default=None, description="Идентификатор клиента/сессии (опционально)"),
+    authorization: str | None = Header(default=None, include_in_schema=False),
 ) -> RequestContext:
+    if not x_api_key and authorization and authorization.lower().startswith("bearer "):
+        x_api_key = authorization[7:].strip()
     if not x_api_key:
-        raise _deny(db, 401, "нет API-ключа (X-API-Key)", request, client_id=x_client_id)
-    key = db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_key(x_api_key), ApiKey.revoked.is_(False)))
-    principal = db.get(Principal, key.principal_id) if key else None
+        raise _deny(db, 401, "нет API-ключа (X-API-Key) или токена сессии", request, client_id=x_client_id)
+    principal, is_session = _authenticate(db, x_api_key)
     if principal is None or not principal.active:
-        raise _deny(db, 401, "неверный или отозванный API-ключ", request, client_id=x_client_id)
-    key.last_used_at = datetime.now(UTC)
-    db.commit()
+        raise _deny(db, 401, "сессия истекла или неверный/отозванный ключ" if is_session
+                    else "неверный или отозванный API-ключ", request, client_id=x_client_id)
 
-    perms = load_permissions(db, principal)
     agent = user = None
     if principal.kind == "agent":
+        # агент — не роль и не имеет собственных прав: права к содержимому берутся у пользователя
         agent = principal.name
+        perms = Permissions(principal=principal.name, roles=[])
         if x_on_behalf_of:
             u = db.scalar(select(Principal).where(Principal.name == x_on_behalf_of, Principal.kind == "user"))
             if u is None or not u.active:
                 raise _deny(db, 403, f"неизвестный пользователь '{x_on_behalf_of}'", request,
                             agent=agent, client_id=x_client_id)
-            perms = intersect(perms, load_permissions(db, u))
+            perms = on_behalf(agent, load_permissions(db, u))
             user = u.name
     else:
         user = principal.name
         if x_on_behalf_of and x_on_behalf_of != principal.name:
             raise _deny(db, 403, "действовать от имени другого пользователя может только агент", request,
                         user=user, client_id=x_client_id)
+        perms = load_permissions(db, principal)
+        if is_session:
+            agent = WEB_AGENT
     return RequestContext(uuid.uuid4().hex[:16], principal, principal.name, agent, user, perms, x_client_id)
 
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 CLASSIFICATIONS = ("public", "internal", "confidential", "secret")
 CONTENT_ACTIONS = ("search", "read", "answer")
-ADMIN_ACTIONS = ("manage_sources", "manage_policies", "manage_masking", "view_audit", "view_catalog")
+ADMIN_ACTIONS = ("manage_sources", "manage_users", "manage_policies", "manage_masking", "view_audit", "view_catalog")
 
 
 def class_level(classification: str | None) -> int:
@@ -91,16 +91,8 @@ def build_permissions(principal: str, roles: list[RoleSpec], all_source_ids: lis
     return perms
 
 
-def intersect(agent: Permissions, user: Permissions) -> Permissions:
-    """Агент действует от имени пользователя: права = агент ∩ пользователь, без админ-прав."""
-    out = Permissions(
-        principal=f"{agent.principal}→{user.principal}",
-        roles=[f"agent:{r}" for r in agent.roles] + [f"user:{r}" for r in user.roles],
-    )
-    for action in CONTENT_ACTIONS:
-        a, u = agent.content.get(action, {}), user.content.get(action, {})
-        for sid in a.keys() & u.keys():
-            lvl = min(a[sid][0], u[sid][0])
-            rule = a[sid][1] if a[sid][0] <= u[sid][0] else u[sid][1]
-            out.content.setdefault(action, {})[sid] = (lvl, f"{a[sid][1]} ∩ {u[sid][1]} → {rule}")
-    return out
+def on_behalf(agent_name: str, user: Permissions) -> Permissions:
+    """Агент не имеет собственных прав: действуя от имени пользователя, он получает ровно его права к
+    содержимому и никаких административных."""
+    return Permissions(principal=f"{agent_name}→{user.principal}", roles=list(user.roles),
+                       content={a: dict(m) for a, m in user.content.items()})

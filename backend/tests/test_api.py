@@ -73,8 +73,17 @@ def test_admin_cannot_read_content(client):
     assert client.get(f"/api/v1/documents/{doc_id}", headers=ADMIN).status_code == 403
     card = client.get(f"/api/v1/admin/documents/{doc_id}", headers=ADMIN).json()
     assert card["chunks"] is None and card["versions"]
-    owner_card = client.get(f"/api/v1/admin/documents/{doc_id}", headers=OWNER).json()
-    assert owner_card["chunks"]
+    # содержимое администратор получает только через отдельную роль доступа
+    docs = client.get("/api/v1/admin/documents", headers=ADMIN).json()["items"]
+    wiki_doc = next(d for d in docs if d["classification"] == "internal")["id"]
+    admin = next(p for p in client.get("/api/v1/admin/principals", headers=ADMIN).json() if p["name"] == "admin")
+    client.patch(f"/api/v1/admin/principals/{admin['id']}", headers=ADMIN,
+                 json={"roles": ["platform_admin", "engineer"]})
+    try:
+        assert client.get(f"/api/v1/documents/{wiki_doc}", headers=ADMIN).status_code == 200
+    finally:
+        client.patch(f"/api/v1/admin/principals/{admin['id']}", headers=ADMIN, json={"roles": ["platform_admin"]})
+    assert client.get(f"/api/v1/documents/{wiki_doc}", headers=ADMIN).status_code == 403
 
 
 def test_guest_denied(client):

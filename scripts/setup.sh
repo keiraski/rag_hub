@@ -42,12 +42,14 @@ for _ in $(seq 1 60); do
 done
 curl -fsS http://localhost:8000/health && echo
 
-admin_key=$(grep -E '^BOOTSTRAP_ADMIN_KEY=' .env | cut -d= -f2-)
+admin_pw=$(grep -E '^BOOTSTRAP_ADMIN_PASSWORD=' .env | cut -d= -f2-)
+demo_pw=$(grep -E '^DEMO_PASSWORD=' .env | cut -d= -f2-)
 cat <<EOF
 
   Web-интерфейс:  http://localhost:${WEB_PORT:-3000}
   Swagger (API):  http://localhost:8000/docs
-  Ключ администратора: ${admin_key}  (в UI: кнопка «Ключи»)
-  Демо-ключи: агент rh_demo_assistant · ИБ rh_demo_secops · владелец знаний rh_demo_owner
+  Вход: admin / ${admin_pw:-admin123} (администратор платформы)
+        secops, ivan.petrov, maria.ivanova, guest, owner / ${demo_pw:-demo123}
+  Ключ агента для REST/MCP: rh_demo_assistant (+ X-On-Behalf-Of: <пользователь>)
 
 EOF
