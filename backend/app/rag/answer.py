@@ -35,8 +35,10 @@ def build_prompt(question: str, hits: list[SearchHit]) -> list[dict]:
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
-def extractive_answer(hits: list[SearchHit]) -> str:
-    lines = ["LLM не подключена — наиболее релевантные фрагменты:"]
+def extractive_answer(hits: list[SearchHit], error: str | None = None) -> str:
+    head = (f"LLM недоступна ({error}) — наиболее релевантные фрагменты:" if error
+            else "LLM не подключена (LLM_PROVIDER=none или нет ключа) — наиболее релевантные фрагменты:")
+    lines = [head]
     for i, h in enumerate(hits[:3], 1):
         snippet = h.text.strip().replace("\n", " ")
         lines.append(f"[{i}] {snippet[:350]}{'…' if len(snippet) > 350 else ''}")
@@ -57,7 +59,7 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
         init_error = None
     model, usage, status, llm_error = None, {}, "answered", None
     if llm is None:
-        answer, model = extractive_answer(hits), "extractive"
+        answer, model = extractive_answer(hits, init_error), "extractive"
         if init_error:
             model, status, llm_error = "extractive-fallback", "llm_error", init_error
     else:
@@ -70,7 +72,7 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
                 log.warning("LLM error: %s", llm_error)
             else:
                 log.exception("LLM error (unexpected): %s", llm_error)
-            answer, model, status = extractive_answer(hits), "extractive-fallback", "llm_error"
+            answer, model, status = extractive_answer(hits, llm_error), "extractive-fallback", "llm_error"
     latency = round((time.perf_counter() - t0) * 1000, 1)
     ctx.spans["llm"] = latency
     t = time.perf_counter()
