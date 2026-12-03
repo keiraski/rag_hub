@@ -1,0 +1,6 @@
+# Локальный офлайн-профиль эмбеддингов: intfloat/multilingual-e5-small (ONNX, CPU).
+# Ставится в Docker-образе (python 3.12); для локальной разработки — по желанию.
+onnxruntime>=1.18
+tokenizers>=0.19
+huggingface_hub>=0.23
+numpy>=1.26

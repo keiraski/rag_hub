@@ -270,3 +270,116 @@ export function Kpi(props: { label: string; value: ReactNode; sub?: ReactNode; t
 export function Json({ value }: { value: any }) {
   return <pre className="json">{JSON.stringify(value, null, 2)}</pre>;
 }
+
+// ---------- флаги чувствительности и Светофор угроз ----------
+
+export const FLAG_LABEL: Record<string, string> = {
+  PII_EMAIL: "E-mail",
+  PII_PHONE: "Телефон",
+  PII_SNILS: "СНИЛС",
+  PII_INN: "ИНН",
+  PII_PASSPORT: "Паспорт",
+  FIN_CARD: "Карта",
+  SECRETS_JWT: "JWT",
+  SECRETS_API_KEY: "API-ключ",
+  SECRETS_PRIV_KEY: "Приватный ключ",
+  SECRETS_PASSWORD: "Пароль",
+  URL_TOKEN: "Токен в URL",
+  NET_IP: "IP-адрес",
+};
+
+export function FlagList({ flags, empty = "—" }: { flags?: string[]; empty?: string }) {
+  if (!flags?.length) return <span className="muted small">{empty}</span>;
+  return (
+    <span className="row gap-xs wrap">
+      {flags.map((f) => (
+        <Badge key={f} kind="info" title={f}>
+          ⚑ {FLAG_LABEL[f] || f}
+        </Badge>
+      ))}
+    </span>
+  );
+}
+
+const SEVERITY: Record<string, [string, string]> = {
+  green: ["good", "🟢 штатно"],
+  orange: ["warning", "🟠 внимание"],
+  red: ["critical", "🔴 угроза"],
+};
+
+export function SeverityBadge({ value }: { value: string }) {
+  const [kind, label] = SEVERITY[value] || ["neutral", value];
+  return <Badge kind={kind}>{label}</Badge>;
+}
+
+export const CATEGORY_LABEL: Record<string, string> = {
+  unflagged_secret: "секрет без флага",
+  unflagged_pii: "ПДн без флага",
+  access_denied: "отказ в доступе",
+  bruteforce_denied: "серия отказов",
+  admin_content_probe: "админ запросил содержимое",
+  flag_weakened: "ослабление защиты",
+  injection_probe: "prompt-injection",
+};
+
+/** Задержки по этапам: p50 — заливка, p95 — маркер; одна шкала для всех строк. */
+export function StageLatency({ stages }: { stages: { stage: string; p50: number; p95: number; n: number }[] }) {
+  const [hover, setHover] = useState<number | null>(null);
+  if (!stages.length) return <Empty>Нет запросов за период</Empty>;
+  const max = Math.max(...stages.map((s) => s.p95), 1);
+  return (
+    <div className="barlist">
+      {stages.map((s, i) => (
+        <div key={s.stage} className={`barrow ${hover === i ? "is-hover" : ""}`} onMouseEnter={() => setHover(i)} onMouseLeave={() => setHover(null)}>
+          <span className="barlabel mono">{s.stage}</span>
+          <span className="bartrack">
+            <span className="barfill" style={{ width: `${(s.p50 / max) * 100}%` }} />
+            <span className="p95-mark" style={{ left: `calc(${(s.p95 / max) * 100}% - 1px)` }} />
+            {hover === i && (
+              <span className="tooltip">
+                <b>{s.stage}</b>
+                <br />
+                p50 {s.p50} мс · p95 {s.p95} мс · n={s.n}
+              </span>
+            )}
+          </span>
+          <span className="barvalue">
+            {s.p50} / {s.p95}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Waterfall одного запроса: этапы последовательно на одной шкале. */
+export function Waterfall({ spans }: { spans: Record<string, number> }) {
+  const order = ["auth", "rbac", "embed", "bm25", "vector", "graph", "rerank", "shadow", "dlp", "llm"];
+  const items = order.filter((k) => typeof spans[k] === "number").map((k) => [k, spans[k]] as [string, number]);
+  const total = spans.total || items.reduce((a, [, v]) => a + v, 0) || 1;
+  let offset = 0;
+  return (
+    <div className="waterfall">
+      {items.map(([k, v]) => {
+        const left = (offset / total) * 100;
+        offset += v;
+        return (
+          <div key={k} className="wf-row">
+            <span className="mono small wf-label">{k}</span>
+            <span className="wf-track">
+              <span className="wf-bar" style={{ left: `${Math.min(left, 99)}%`, width: `${Math.max((v / total) * 100, 0.8)}%` }} />
+            </span>
+            <span className="small wf-val">{v} мс</span>
+          </div>
+        );
+      })}
+      <div className="wf-row">
+        <span className="mono small wf-label">total</span>
+        <span className="wf-track" />
+        <span className="small wf-val">
+          <b>{total} мс</b>
+        </span>
+      </div>
+    </div>
+  );
+}

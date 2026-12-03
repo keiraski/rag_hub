@@ -1,204 +1,176 @@
-# RAG Hub — архитектурный набросок (MVP)
+# RAG Hub — архитектура (версия 0.2, по архитектурной спецификации)
 
-> Статус: черновик v0.1 для MVP хакатона. Архитектура следует референсной схеме кейса;
-> ниже — как каждый блок схемы ложится на наши модули, модель данных, контракт и ключевые решения.
+RAG Hub — self-hosted **Knowledge & Security Middleware** между корпоративными источниками и любыми ИИ-агентами.
+Платформа подключает источники, версионирует документы, выполняет **Tri-Hybrid поиск** (BM25 + вектор + граф
+сущностей), применяет **ACL от имени пользователя** и **DLP-маскирование на лету**, и отдаёт агенту проверенную
+подборку контекста (фрагменты, цитаты, страницы, разделы, связи графа, оценки) через **REST (OpenAPI 3.1)** и **MCP**.
+Генерация ответа (GigaChat) — опциональная демо-функция, основной контракт — `POST /api/v1/retrieve`.
 
-## 1. Контекст и границы
+## 1. Архитектурные инварианты
 
-RAG Hub — единый слой знаний между корпоративными источниками и любыми ИИ-агентами.
-Агенты не строят свой RAG: они ходят в Hub по одному контракту (REST/OpenAPI 3.1, позже MCP),
-а доступ, маскирование и аудит обеспечиваются **платформой**, а не агентом.
+1. **Middleware, а не чат-бот.** Агент получает подборку и сам строит ответ; `/answer` — демо.
+2. **Безопасность в детерминированном коде.** Политика, DLP и аудит — в ядре, одинаково для всех источников и
+   агентов; никаких решений «в промпте».
+3. **У агента нет собственной роли.** Агент аутентифицируется ключом (идентификация клиента, аналитика), а все
+   проверки выполняются от имени пользователя (`X-User-ID` / `X-On-Behalf-Of`, в консоли — сессия).
+4. **Сырое версионированное хранение + флаги + страховочный контур.** Исходный текст хранится полностью и
+   маскируется только при выдаче и перед любым обращением к LLM. Владелец ставит флаги чувствительности; если
+   ПДн/секрет найден в документе без флага, он всё равно маскируется, а ИБ получает 🟠/🔴.
+5. **Мягкое удаление с удержанием 30 дней.** `deleted_at` мгновенно скрывает документ из поиска, графа и API;
+   ночная очистка стирает его физически, аудит сохраняется.
+6. **Автономность.** `docker compose up` на ноутбуке без GPU; без интернета — локальная модель эмбеддингов или
+   режим `bm25_graph_fallback`.
 
-```mermaid
-flowchart TB
-  subgraph SRC[Источники]
-    N[Notion / Wiki]
-    GH[GitHub]
-    F[Файлы PDF/DOCX/MD/TXT/HTML]
-  end
-  subgraph HUB[RAG Hub]
-    CON[Коннекторы и синхронизация<br/>токен · инкрементальность · идемпотентность]
-    PIPE[Конвейер знаний<br/>нормализация → чанкинг → метаданные/ACL → маскирование#1 → эмбеддинги]
-    CAT[(Каталог и метаданные<br/>PostgreSQL)]
-    VEC[(Векторный индекс<br/>pgvector)]
-    LEX[(Лексический индекс<br/>BM25)]
-    POL[Политика доступа<br/>RBAC · deny-by-default · аудит]
-    RET[Retrieval API<br/>гибридный поиск + RRF + rerank]
-    GEN[RAG-ответ<br/>GigaChat · маскирование#2]
-    MON[Мониторинг: аудит · метрики · дашборд]
-    ADM[Admin UI: источники · роли · правила · playground]
-  end
-  LLM[[GigaChat API]]
-  A1[Демо-чат-агент]
-  A2[Внешние агенты / MCP-клиенты]
+## 2. Топология и стек
 
-  N & GH & F --> CON --> PIPE --> CAT & VEC & LEX
-  CAT & VEC & LEX --> RET
-  POL --> RET
-  RET --> GEN --> LLM
-  RET --> A1 & A2
-  GEN --> A1 & A2
-  MON -.-> CON & PIPE & POL & RET & GEN
-  ADM -.-> CON & POL & PIPE
+| Контейнер | Образ | Роль |
+|---|---|---|
+| `db` | `pgvector/pgvector:pg17` | PostgreSQL 17: каталог, версии, сырой текст, ACL, DLP, граф, аудит; `tsvector` (словарь `russian`, GIN) и pgvector (HNSW, cosine) |
+| `api` | `python:3.12-slim`, UID 10001 | FastAPI: REST + MCP, политика, DLP, конвейер, Tri-Hybrid поиск, планировщик (синки по расписанию, ночная очистка), SSE-лента |
+| `web` | `nginx-unprivileged` (UID 101, :8080) | React-консоль, прокси на API, SSE без буферизации |
+
+| Слой | Технология |
+|---|---|
+| Разбор документов | PyMuPDF (постранично, заголовки по размеру шрифта) + pdfplumber для страниц с таблицами; python-docx; BeautifulSoup |
+| Чанкинг | structure-aware: `section_path`, `page_number`, смещения; таблицы режутся по строкам с повтором шапки |
+| Морфология | pymorphy3 (леммы для BM25 в SQLite-режиме и для сопоставления запроса с сущностями) |
+| Полнотекст | PostgreSQL FTS: `to_tsvector('russian', section_path ‖ search_text)` + GIN, ранжирование `ts_rank_cd` (ParadeDB не используется) |
+| Векторы | pgvector, столбец без фиксированной размерности, частичный HNSW-индекс на каждую модель: `((embedding::vector(N)) vector_cosine_ops) WHERE embedding_model = '…'` |
+| Эмбеддинги | GigaChat Embeddings (основной) → `intfloat/multilingual-e5-small` (ONNX, CPU, ~120 МБ, офлайн после загрузки) → без векторов |
+| Граф | `entities`, `entity_mentions`, `entity_edges` (provenance `document_id`), обход `WITH RECURSIVE` |
+| DLP | модуль `regex` с таймаутом 0,5 с, линтер ReDoS/жадности, валидатор Луна, 5 действий |
+| Секреты источников | AES-256-GCM (`cryptography`), ключ `MASTER_ENCRYPTION_KEY` |
+| Сессии консоли | PBKDF2-SHA256 для паролей, HMAC-подписанный токен (12 ч) |
+| Frontend | React + Vite + TypeScript |
+
+Режим разработки и тестов: SQLite + Python-BM25 + косинус в Python + `hash`-эмбеддинги (без сети).
+
+GigaChat: OAuth `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`Basic`, `RqUID`, `scope`), токен 30 мин
+кешируется; `https://gigachat.devices.sberbank.ru/api/v1/{chat/completions,embeddings}`; TLS — сертификат
+НУЦ Минцифры (`make certs`).
+
+## 3. Модель данных (`backend/app/models.py`)
+
+```
+sources ──< documents ──< document_versions (raw_content — полный текст, SHA-256)
+   │           │  sensitivity_flags[], owner_id, deleted_at, purge_after, blocked
+   │           └──< chunks (text — исходный, search_text — очищенный, section_path, page_number,
+   │                        char_start/end, embedding, embedding_model, search_tsv)
+   │                   └──< entity_mentions >── entities (issue, document_ref, abbreviation, term,
+   │                                                      component, repo, tag; alias_of)
+   │           entity_edges (from, to, relation, document_id — provenance для ACL)
+   └ config_encrypted (AES-GCM: настройки + токен)
+
+principals (user|agent) >──< roles (системные: platform_admin, security_officer, knowledge_owner, user;
+                                     роли доступа: employee, engineer, …)
+acl_rules (subject role|user, resource source|document, actions[search, read, manage_acl, manage_flags],
+           effect allow|deny)
+masking_rules (flag_code, is_global_safety_net, severity_if_unflagged, owner_doc_id — правило владельца)
+flag_requests (ИБ → владелец документа)
+audit_events (api_request со spans_ms, policy_decision, retrieval, generation, sync, ingest, auth, …)
+document_usage_events (was_permitted=false → Denied Demand)   dlp_events (без значений)
+security_alerts (green|orange|red, category, status)          schema_meta (версия схемы)
 ```
 
-## 2. Соответствие референсной схеме
+Версия схемы хранится в `schema_meta`; при несовпадении в демо-режиме БД пересоздаётся и засевается заново
+(`ALLOW_SCHEMA_RESET`), иначе API не стартует и просит `make reset`.
 
-| Блок референсной схемы | Наш компонент (MVP) | Где в коде |
-|---|---|---|
-| Коннекторы и синхронизация | `Connector` → `RawDocument`; Notion, GitHub, загрузка файлов; синк как фоновая задача, идемпотентность по `content_hash` | `backend/app/ingestion/connectors/` |
-| Конвейер знаний | normalize → chunk (перекрытие) → маскирование (рубеж «индексация») → эмбеддинги | `backend/app/ingestion/pipeline.py` |
-| Каталог знаний и метаданные | PostgreSQL: sources, documents, versions, chunks, entities | `backend/app/models.py` |
-| Векторный индекс | pgvector в том же PostgreSQL (меньше движущихся частей на ноутбуке) | `backend/app/retrieval/vector.py` |
-| Полнотекстовый индекс | BM25 (Okapi) по разрешённым фрагментам | `backend/app/retrieval/bm25.py` |
-| Политика доступа | RBAC: роль доступа × источник → потолок классификации, deny-by-default, агент берёт права пользователя | `backend/app/policy/` |
-| Retrieval API | REST `/api/v1/*`, гибрид BM25 + вектор, слияние RRF, rerank | `backend/app/api/`, `backend/app/retrieval/hybrid.py` |
-| Агенты / MCP-клиенты | демо-чат, любой HTTP-агент, MCP-клиенты через `/mcp` (Streamable HTTP) | `frontend/`, `backend/app/api/mcp.py` |
-| Мониторинг (сквозной) | события аудита в БД + агрегаты для дашборда + `/metrics` (Prometheus) | `backend/app/audit/` |
-| Admin UI (сквозной) | мастер источников, каталог, матрица ролей, редактор/тестер regex, дашборд | `frontend/` |
+## 4. Поток индексации
 
-## 3. Технологический выбор
+1. Коннектор (`files`, `github`, `notion`, загрузка) выдаёт `RawDocument`; синк по кнопке, при загрузке или по
+   расписанию (`hourly`, `daily`, cron `m h * * *`).
+2. Нормализация в Markdown (PDF — с маркерами страниц `[[page:N]]`), YAML-шапка: `title`, `labels`, `flags`,
+   `owner`, `acl_allow`/`acl_deny` (импорт прав при первом появлении документа).
+3. SHA-256: без изменений — пропуск; иначе новая версия (флаги и ACL наследуются). Документ в корзине синк не
+   воскрешает; исчезнувший из источника — мягко удаляется.
+4. Чанкинг → `search_text = DLP(text)` (гигиена индекса) → эмбеддинги по `search_text` → сущности и рёбра
+   (тоже по очищенному тексту — секреты не становятся узлами).
+5. Первичный DLP-скан сырого текста: срабатывание по флагу — 🟢 `dlp_event`, страховки без флага — инцидент 🟠/🔴.
 
-| Решение | Выбор | Почему |
-|---|---|---|
-| API | Python 3.12, FastAPI, OpenAPI 3.1 из коробки | контракт генерируется автоматически |
-| Хранилище | PostgreSQL 16 + pgvector | каталог, ACL, векторы и аудит в одной БД; транзакционно; одна команда `docker compose up` |
-| Лексический поиск | BM25 в приложении (по фрагментам, прошедшим ACL-фильтр) | честный BM25; при росте — OpenSearch/ParadeDB, интерфейс не меняется |
-| LLM | **GigaChat** (OAuth2 → access token на 30 мин, `chat/completions`) | токены есть у команды; провайдер за интерфейсом `LLMProvider` |
-| Эмбеддинги | GigaChat `Embeddings` (1024) / локальный провайдер `hash` для офлайна и тестов | демо работает и без сети |
-| Фоновые задачи | MVP: BackgroundTasks FastAPI; этап 2: Celery + Redis | меньше инфраструктуры на старте |
-| Regex | модуль `regex` с таймаутом | защита от ReDoS в пользовательских правилах |
-| Frontend | React + Vite | админка и демо-чат |
-
-### Особенности GigaChat, которые учтены
-- Авторизация: `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth`, заголовки `Authorization: Basic <ключ авторизации>`, `RqUID: <uuid4>`, тело `scope=GIGACHAT_API_PERS` (или `_B2B`/`_CORP`). Токен живёт 30 мин → кешируем и обновляем заранее.
-- API: `https://gigachat.devices.sberbank.ru/api/v1` — `/chat/completions`, `/embeddings`, `/models`.
-- TLS: сертификат НУЦ Минцифры. Либо монтируем `russian_trusted_root_ca.pem` (`GIGACHAT_CA_BUNDLE`), либо `GIGACHAT_VERIFY_SSL=false` только для демо.
-- В LLM уходит **только** текст после маскирования (вопрос и фрагменты).
-
-## 4. Модель знаний
-
-`документ → фрагмент → сущность → права → версия`
-
-```mermaid
-erDiagram
-  SOURCE ||--o{ DOCUMENT : contains
-  SOURCE ||--o{ SYNC_JOB : runs
-  DOCUMENT ||--o{ DOCUMENT_VERSION : has
-  DOCUMENT_VERSION ||--o{ CHUNK : split_into
-  CHUNK ||--o{ ENTITY : mentions
-  ROLE ||--o{ GRANT : has
-  SOURCE ||--o{ GRANT : "scoped by"
-  PRINCIPAL }o--o{ ROLE : assigned
-  PRINCIPAL ||--o{ API_KEY : owns
-  MASKING_RULE ||--o{ AUDIT_EVENT : "fires in"
-```
-
-- **Source** — подключение: тип (`notion|github|files`), конфиг, секрет (токен), расписание, статус синка, классификация по умолчанию.
-- **Document** — внешняя сущность (`external_id`, `url`, `title`, `classification`: `public|internal|confidential`), `current_version`.
-- **DocumentVersion** — снимок контента: `content_hash` (идемпотентность и дедупликация), время, номер версии. Старые версии остаются в каталоге, индексируется текущая.
-- **Chunk** — фрагмент текущей версии: уже **замаскированный** текст, позиция, заголовок раздела, эмбеддинг, модель эмбеддинга, `content_hash`.
-- **Entity** — извлечённые сущности фрагмента: метки/теги источника, ключи задач, а также **типы** скрытых данных (`EMAIL`, `CARD`), без значений.
-- **Права** — `Role` → `Grant(role, source|*, action, max_classification)`; `Principal` (user/agent) ↔ роли; `ApiKey` (хранится хеш).
-- **MaskingRule** — имя, regex, флаги, действие, область (`index|output|both`), приоритет, исключения, включено/выключено.
-- **AuditEvent** — тип, request_id, принципал, агент, пользователь, решение, правило, метрики; **без исходных значений**.
-
-## 5. Политика доступа
-
-Принципы: **deny by default**, минимальные привилегии, проверка **в момент запроса**, каждое решение — в аудит.
-
-- **Действия над содержимым** (в разрезе источника): `search`, `read`, `answer`.
-- **Административные действия** (глобальные): `manage_sources`, `manage_users`, `manage_policies`, `manage_masking`, `view_catalog`, `view_audit`.
-- **Классификация**: grant содержит `max_classification`; документ `confidential` не виден роли с потолком `internal`.
-- **Агент — не роль**: агент аутентифицируется ключом и передаёт `X-On-Behalf-Of: <user>`; эффективные права = права пользователя к содержимому (без админ-прав). Без пользователя агент не видит ничего. Веб-чат — встроенный агент `web-console` от имени вошедшего в консоль.
-- **Вход в консоль**: `POST /api/v1/auth/login` (логин/пароль, PBKDF2) → подписанный HMAC токен сессии на 12 ч; меню UI строится по административным правам, сервер проверяет каждый запрос.
-- Фильтр прав применяется **внутри retrieval** (до ранжирования), а не постфильтром ответа: закрытый фрагмент не попадает ни в топ, ни в LLM.
-
-| Роль | Источники (содержимое) | Админ-действия |
-|---|---|---|
-| platform_admin | — (только через отдельную роль доступа) | manage_sources, manage_users, manage_policies, manage_masking, view_catalog, view_audit |
-| security_officer | — (знания не меняет) | manage_masking, manage_policies, view_audit |
-| knowledge_owner | — (через роль доступа) | manage_sources, view_catalog, view_audit |
-| user | через роли доступа | — (чат через агента) |
-| employee (роль доступа) | Wiki и загруженные файлы, `max=internal` | — |
-| engineer (роль доступа) | все источники, `max=confidential` | — |
-| агент | не роль: права пользователя из `X-On-Behalf-Of` | — |
-
-## 6. Обфускация (два рубежа)
-
-1. **Индексация.** Правила со scope `index|both` применяются к тексту, заголовкам и метаданным до чанкинга и эмбеддингов → в индексе и векторах нет исходных значений.
-2. **Выдача.** Правила со scope `output|both` применяются к вопросу (до отправки в LLM), к фрагментам и цитатам, к ответу LLM — до возврата клиенту.
-
-Действия: `mask_tail` (оставить N последних символов), `remove`, `label` (`[CARD_NUMBER]`), `hash` (HMAC-SHA256, усечённый), `template` (`***-***-*** **`).
-Конфликты: правила применяются по приоритету, пересекающиеся совпадения у правила с меньшим приоритетом отбрасываются. Исключения — список regex/литералов, которые не маскируются.
-Стартовый набор: СНИЛС, ИНН, телефон, e-mail (из ТЗ) + карта (проверка Луна), паспорт РФ, JWT, API-ключи (`sk-`, `ghp_`, `AKIA`…), приватные ключи PEM, IPv4, URL с токеном.
-Тестер: подсветка совпадений, «до → после», предупреждения о жадных/широких выражениях; образец не сохраняется и не логируется.
-
-## 7. Поток запроса `/api/v1/answer`
+## 5. Поток выдачи (`/retrieve`, `/answer`, MCP)
 
 ```mermaid
 sequenceDiagram
-  participant A as Агент
-  participant H as RAG Hub API
-  participant P as Policy
-  participant R as Retrieval
-  participant M as Masking
-  participant G as GigaChat
-  participant L as Audit
-  A->>H: POST /answer (X-API-Key, X-On-Behalf-Of, question)
-  H->>P: эффективные права (права пользователя)
-  P-->>L: policy_decision allow/deny + правило
-  H->>M: маскировать вопрос (output)
-  H->>R: hybrid(BM25 + vector) по разрешённым источникам → RRF → rerank
-  R-->>L: retrieval: doc/chunk ids, scores, стратегия
-  H->>M: маскировать фрагменты (output)
-  H->>G: prompt с пронумерованными источниками
-  G-->>H: ответ с [n]
-  H->>M: маскировать ответ (output)
-  M-->>L: masking hits (правило, место, действие)
-  H-->>L: generation: модель, токены, задержка, статус
-  H-->>A: answer + citations(url, score) + request_id
+  participant A as Агент / MCP-клиент
+  participant H as RAG Hub
+  participant P as Политика
+  participant S as Поиск (BM25 + вектор + граф)
+  participant D as DLP
+  participant L as Аудит/Светофор
+  A->>H: X-API-Key + X-User-ID, query
+  H->>D: маскировать запрос; детектор prompt-injection → 🔴
+  H->>P: изоляция admin? → 403 admin_content_isolation + 🟠
+  P-->>H: список разрешённых document_id (deny-by-default, explicit deny wins, владелец, deleted_at, blocked)
+  H->>S: каналы только по разрешённым документам → взвешенный RRF → rerank
+  S-->>H: фрагменты + Denied Demand (закрытые релевантные документы — только в журнал)
+  H->>D: DLP на лету: правила флагов ∪ правила владельца ∪ глобальная страховка
+  D-->>L: dlp_events (без значений), неразмеченные данные → 🟠/🔴
+  H-->>A: подборка: текст, section_path, page_number, version, score, ranks, entities, policy, spans_ms
+  H->>L: api_request (spans_ms: auth, rbac, embed, bm25, vector, graph, rerank, dlp, llm), usage
 ```
 
-Если релевантных фрагментов нет или нет прав — честный ответ «не знаю / нет доступа» (статус `no_answer` / `denied`), это тоже метрика.
+RRF: `score = Σ w_c / (k + rank_c)`, `k = 60`, веса `bm25=1.0, vector=1.0, graph=0.6` (`RRF_WEIGHTS`);
+нормировка на все запрошенные каналы, затем `0.7·RRF + 0.3·покрытие терминов + 0.05 за совпадение заголовка +
+0.02 за свежесть`. Если векторов нет (сеть, ключ, модель) — `strategy = bm25_graph_fallback`, HTTP 200.
 
-## 8. Контракт для агентов (REST, OpenAPI 3.1)
+## 6. Политика доступа
+
+| Роль | Источники, пользователи, ключи | ACL и флаги | Содержимое | DLP, аудит, Светофор |
+|---|---|---|---|---|
+| `platform_admin` | полное | на все документы | **запрещено по умолчанию** (только через отдельную роль чтения) | KPI без содержимого |
+| `knowledge_owner` | загрузка файлов | свои документы: права, флаги, локальные regex | свои + по ACL | входящие заявки ИБ |
+| `security_officer` | нет | заявки владельцам, блокировка документа | **запрещено** | полное: DLP, аудит, Светофор, Denied Demand |
+| `user` и роли доступа | нет | нет | строго по `acl_rules` | нет |
+
+Документ разрешён ⇔ (allow на источник ∨ allow на документ ∨ владелец) ∧ нет deny на источник/документ ∧ не
+удалён ∧ не заблокирован. ACL на роли `platform_admin`/`security_officer` игнорируется (изоляция); если у
+администратора нет другой роли с разрешениями — `403 admin_content_isolation`, запись в аудит и 🟠.
+Список разрешённых документов передаётся внутрь всех трёх каналов поиска (pre-filtering), а не постфильтром.
+
+## 7. DLP, флаги и «Светофор угроз»
+
+Эффективные правила документа = правила его флагов ∪ правила владельца ∪ глобальная страховка
+(`is_global_safety_net`). Применение: вопрос, фрагменты, заголовки, имена сущностей, документ, ответ LLM.
+
+| Уровень | События |
+|---|---|
+| 🟢 | разрешённые запросы, маскирование по флагам документа, успешные синки |
+| 🟠 | одиночный отказ, ПДн без флага, попытка админа прочитать содержимое, снятие флага/правила владельцем |
+| 🔴 | секреты/карты/токены без флага, ≥3 отказов одного пользователя за 5 минут, prompt-injection |
+
+Цикл: ИБ открывает инцидент → «Запросить флаг» → `flag_request` владельцу → владелец в 1 клик добавляет флаг →
+инцидент `resolved`. При критичной утечке ИБ может заблокировать документ.
+
+## 8. Граф сущностей и защита от Graph Inference Leakage
+
+Узел виден, только если упомянут в разрешённом документе; переход по ребру — только если документ-доказательство
+ребра разрешён. Обход на 1–2 шага — один запрос `WITH RECURSIVE` (PostgreSQL и SQLite). Если два открытых
+документа связаны только через закрытый, переход невозможен (тест `test_graph_inference_leakage`).
+
+## 9. Контракты
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| GET | `/api/v1/sources` | список доступных источников |
-| POST | `/api/v1/search` | гибридный поиск: фрагменты + score + ссылки |
-| GET | `/api/v1/documents/{id}` | документ (замаскированный) |
-| POST | `/api/v1/answer` | RAG-ответ с цитатами |
-| POST | `/api/v1/feedback` | «полезно / не полезно» по `request_id` |
+| POST | `/api/v1/retrieve` (`/search` — синоним) | Tri-Hybrid подборка с цитатами, страницами, связями, policy, dlp, spans |
+| POST | `/api/v1/answer` | демо-ответ GigaChat с цитатами |
+| GET | `/api/v1/documents/{id}?version=&page=` | очищенный документ/страница/версия |
+| POST | `/api/v1/graph/explore` | подграф сущности в пределах прав |
+| GET | `/api/v1/sources`, `/api/v1/me` | доступные источники, эффективные права |
+| POST | `/mcp` | MCP: `search_knowledge`, `explore_entity_graph`, `get_document_section`, `list_sources`, `ask_knowledge`, `whoami`, `submit_feedback` |
+| * | `/api/v1/admin/...` | источники, каталог и корзина, флаги, ACL (матрица, правила, симулятор), пользователи и агенты, DLP, Светофор, заявки на флаги, мониторинг, Denied Demand, аудит, SSE |
 
-Админ-контур: `/api/v1/admin/*` — источники и синк, загрузка файлов, каталог, роли/гранты/принципалы/ключи, проверка доступа, правила маскирования и тестер, аудит, метрики.
-Аутентификация: `X-API-Key` (хеш в БД). Документация: `/docs`, схема — `/openapi.json`.
+## 10. Мониторинг
 
-## 9. Мониторинг
+Встроенный дашборд + `/metrics` (Prometheus): запросы по агентам/пользователям/источникам, p50/p95 по этапам и
+waterfall каждого запроса, топ документов, **мёртвые знания** (0 обращений), **пробелы знаний** (0 фрагментов или
+низкий score), обратная связь, стратегии поиска; **Denied Demand** — только `security_officer`; **живая лента** —
+SSE `GET /api/v1/admin/monitoring/stream` (через `fetch`, токен в заголовке, не в URL).
 
-События: `api_request`, `retrieval`, `policy_decision`, `masking`, `generation`, `feedback`, `sync`.
-Дашборд: запросы по агентам / пользователям / источникам; доля отказов и причины; срабатывания правил; топ документов; вопросы без ответа; доля ответов с цитатами; задержка и токены.
-Экспорт: `/metrics` для Prometheus (опционально Grafana).
+## 11. Ограничения версии
 
-## 10. Развёртывание
-
-`docker compose up` → `db` (pgvector/pgvector:pg16), `api` (FastAPI), `web` (React, nginx).
-Секреты только в `.env` (в git — `.env.example`). Демо-данные синтетические, загружаются скриптом `seed`.
-
-## 11. План MVP (несколько часов)
-
-1. ✅ Набросок архитектуры, каркас репозитория.
-2. Ядро: модель данных, маскирование + тесты, политика + тесты, аудит.
-3. Конвейер: файлы → чанкинг → эмбеддинги → гибридный поиск; GitHub и Notion.
-4. GigaChat: токен, ответ с цитатами; фолбэк без LLM (экстрактивный ответ).
-5. Админ-API, метрики, сид демо-данных.
-6. Frontend: чат с переключением роли, тестер regex, матрица ролей, дашборд.
-7. README, отчёт о безопасности, негативные тесты.
-
-**Этап 2 (после MVP):** Celery/Redis и расписания, вебхуки, cross-encoder rerank, OpenTelemetry, Alembic-миграции, Jira/Confluence, OIDC для пользователей.
-
-## 12. Известные ограничения MVP
-- BM25 считается в процессе по разрешённым фрагментам: подходит для объёмов демо (до ~десятков тысяч фрагментов).
-- Пользователь передаётся агентом в заголовке и доверяется по ключу агента (нет OIDC).
-- Синк запускается вручную или кнопкой, расписание хранится, но планировщик появится на этапе 2.
+- Полнотекстовый канал — встроенный FTS PostgreSQL (`ts_rank_cd`), а не «честный» BM25 (ParadeDB `pg_search`
+  сознательно не используется); в SQLite-режиме — Okapi BM25.
+- Векторный канал ищет только по векторам той модели, которой проиндексированы фрагменты; смена профиля
+  эмбеддингов требует переиндексации (до неё — fallback).
+- Код PostgreSQL-специфичных частей (FTS, HNSW, `SET LOCAL hnsw.*`) проверяется при первом запуске в Docker;
+  автотесты выполняются на SQLite.

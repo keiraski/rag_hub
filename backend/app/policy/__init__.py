@@ -1,17 +1,17 @@
 from .engine import (
     ADMIN_ACTIONS,
-    CLASSIFICATIONS,
     CONTENT_ACTIONS,
+    CONTENT_ISOLATED_ROLES,
+    RESOURCE_ACTIONS,
+    AclSpec,
     Decision,
-    GrantSpec,
     Permissions,
     RoleSpec,
     build_permissions,
-    class_level,
     on_behalf,
 )
 
 __all__ = [
-    "ADMIN_ACTIONS", "CLASSIFICATIONS", "CONTENT_ACTIONS", "Decision", "GrantSpec", "Permissions",
-    "RoleSpec", "build_permissions", "class_level", "on_behalf",
+    "ADMIN_ACTIONS", "CONTENT_ACTIONS", "CONTENT_ISOLATED_ROLES", "RESOURCE_ACTIONS", "AclSpec", "Decision",
+    "Permissions", "RoleSpec", "build_permissions", "on_behalf",
 ]

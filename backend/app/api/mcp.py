@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from ..db import get_db
 from . import agent
 from .deps import RequestContext, get_context
-from .schemas import AnswerRequest, FeedbackRequest, SearchRequest
+from .schemas import AnswerRequest, FeedbackRequest, GraphExploreRequest, SearchRequest
 
 router = APIRouter(tags=["mcp"])
 
@@ -29,7 +29,7 @@ SERVER_INFO = {"name": "rag-hub", "title": "RAG Hub — корпоративна
 INSTRUCTIONS = (
     "RAG Hub — единый слой корпоративных знаний (Wiki/Notion, GitHub, файлы). "
     "Для ответа на вопрос используйте ask_knowledge (ответ с цитатами [n]); для сырых фрагментов — "
-    "search_knowledge; полный текст — get_document. Доступ равен правам пользователя "
+    "search_knowledge (Tri-Hybrid, цитаты со страницами); связи — explore_entity_graph; текст — get_document_section. Доступ равен правам пользователя "
     "(X-On-Behalf-Of); чувствительные данные замаскированы ([EMAIL], ***, [TOKEN]) — не пытайтесь их восстановить."
 )
 
@@ -55,13 +55,15 @@ TOOLS: list[dict] = [
     {
         "name": "search_knowledge",
         "title": "Поиск по базе знаний",
-        "description": "Гибридный поиск (BM25 + векторный, RRF, rerank): фрагменты документов с оценкой релевантности.",
+        "description": "Tri-Hybrid поиск (BM25 + векторный + граф сущностей, RRF, rerank): очищенная подборка "
+                       "фрагментов с цитатами, разделом, номером страницы, версией и оценкой релевантности.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
                 "top_k": {"type": "integer", "minimum": 1, "maximum": 30, "default": 6},
                 "source_ids": {"type": "array", "items": {"type": "string"}},
+                "use_graph": {"type": "boolean", "default": True},
                 "strategy": {"type": "string", "enum": ["hybrid", "bm25", "vector"], "default": "hybrid"},
             },
             "required": ["query"],
@@ -69,12 +71,31 @@ TOOLS: list[dict] = [
         "annotations": _RO,
     },
     {
-        "name": "get_document",
-        "title": "Получить документ",
-        "description": "Полный текст текущей версии документа (замаскированный) по document_id из результатов поиска.",
+        "name": "explore_entity_graph",
+        "title": "Граф сущностей",
+        "description": "Связанные сущности (сервисы, аббревиатуры, задачи, репозитории) и документы на 1–2 шага "
+                       "от заданной сущности — строго в пределах прав пользователя.",
         "inputSchema": {
             "type": "object",
-            "properties": {"document_id": {"type": "string"}},
+            "properties": {
+                "entity_name": {"type": "string"},
+                "hops": {"type": "integer", "minimum": 1, "maximum": 2, "default": 2},
+            },
+            "required": ["entity_name"],
+        },
+        "annotations": _RO,
+    },
+    {
+        "name": "get_document_section",
+        "title": "Раздел документа",
+        "description": "Очищенный текст документа по document_id; можно указать версию и страницу PDF.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "document_id": {"type": "string"},
+                "version": {"type": "integer", "minimum": 1},
+                "page": {"type": "integer", "minimum": 1},
+            },
             "required": ["document_id"],
         },
         "annotations": _RO,
@@ -89,7 +110,7 @@ TOOLS: list[dict] = [
     {
         "name": "whoami",
         "title": "Мои права",
-        "description": "Принципал, роли и эффективные права (агент получает права пользователя) для текущего подключения.",
+        "description": "Пользователь, роли и эффективные права (у агента нет своих прав — права пользователя).",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": _RO,
     },
@@ -113,19 +134,24 @@ TOOLS: list[dict] = [
 
 # ---------- форматирование результатов для LLM ----------
 
-def _hidden(r: dict) -> str:
-    n = r.get("hidden_by_policy") or 0
-    return f" Ещё {n} релевантных фрагментов недоступны по правам." if n else ""
+def _where(h: dict) -> str:
+    parts = [h.get("section_path") or h.get("heading") or ""]
+    if h.get("page_number"):
+        parts.append(f"стр. {h['page_number']}")
+    return ", ".join(p for p in parts if p)
 
 
 def _fmt_search(r: dict) -> str:
     if not r["results"]:
-        return "Ничего не найдено в доступных источниках." + _hidden(r)
-    lines = [f"Найдено фрагментов: {len(r['results'])} (request_id {r['request_id']}).{_hidden(r)}"]
+        return "Ничего не найдено в доступных источниках."
+    lines = [f"Найдено фрагментов: {len(r['results'])}; стратегия {r['strategy']} (request_id {r['request_id']})."]
     for i, h in enumerate(r["results"], 1):
-        head = h["title"] + (f" › {h['heading']}" if h.get("heading") else "")
-        lines.append(f"\n[{i}] {head}\nисточник: {h['source_name']}; релевантность {h['score']:.2f}; "
-                     f"document_id={h['document_id']}" + (f"; url={h['url']}" if h.get("url") else "")
+        where = _where(h)
+        links = ", ".join(e["entity"] for e in h.get("entities", [])[:5])
+        lines.append(f"\n[{i}] {h['title']}" + (f" › {where}" if where else "")
+                     + f"\nисточник: {h['source_name']}; версия {h['version']}; релевантность {h['score']:.2f}; "
+                     f"каналы: {', '.join(h['channels'])}; document_id={h['document_id']}"
+                     + (f"; url={h['url']}" if h.get("url") else "") + (f"\nсвязи графа: {links}" if links else "")
                      + f"\n{h['text']}")
     return "\n".join(lines)
 
@@ -135,11 +161,25 @@ def _fmt_answer(r: dict) -> str:
     if r["citations"]:
         out.append("\nИсточники:")
         for c in r["citations"]:
-            out.append(f"[{c['n']}] {c['title']}" + (f" › {c['heading']}" if c.get("heading") else "")
+            where = _where(c)
+            out.append(f"[{c['n']}] {c['title']}" + (f" › {where}" if where else "")
                        + f" — {c['source']}" + (f", {c['url']}" if c.get("url") else "")
                        + f" (document_id={c['document_id']}, релевантность {c['score']:.2f})")
-    out.append(f"\nстатус: {r['status']}; request_id: {r['request_id']}{_hidden(r)}")
+    out.append(f"\nстатус: {r['status']}; request_id: {r['request_id']}")
     return "\n".join(out)
+
+
+def _fmt_graph(r: dict) -> str:
+    if not r["nodes"]:
+        return f"Сущность «{r['entity']}» не найдена в доступных документах."
+    names = {n["id"]: n["name"] for n in r["nodes"]}
+    lines = [f"Граф вокруг «{r['entity']}»: узлов {len(r['nodes'])}, связей {len(r['edges'])}."]
+    for n in r["nodes"][:25]:
+        lines.append(f"- {n['name']} ({n['type']}, шаг {n['depth']})" + (f": {n['description']}" if n["description"] else ""))
+    for e in r["edges"][:25]:
+        lines.append(f"  {names.get(e['from'], '?')} — {names.get(e['to'], '?')} [{e['relation']}]")
+    lines.append("Документы: " + "; ".join(f"{d['title']} (document_id={d['id']})" for d in r["documents"][:15]))
+    return "\n".join(lines)
 
 
 def _call_tool(name: str, args: dict, ctx: RequestContext, db: Session) -> tuple[str, Any]:
@@ -149,11 +189,18 @@ def _call_tool(name: str, args: dict, ctx: RequestContext, db: Session) -> tuple
     if name == "search_knowledge":
         r = jsonable_encoder(agent.search(SearchRequest(**args), ctx, db))
         return _fmt_search(r), r
-    if name == "get_document":
+    if name in ("get_document_section", "get_document"):
         if not isinstance(args.get("document_id"), str):
             raise ValueError("document_id обязателен")
-        r = jsonable_encoder(agent.get_document(args["document_id"], ctx, db))
-        return f"# {r['title']}\nисточник: {r['source']['name']}; версия {r['version']}\n\n{r['text']}", r
+        r = jsonable_encoder(agent.get_document(args["document_id"], args.get("version"), args.get("page"), ctx, db))
+        where = f"; страница {r['page']}" if r.get("page") else ""
+        return f"# {r['title']}\nисточник: {r['source']['name']}; версия {r['version']}{where}\n\n{r['text']}", r
+    if name == "explore_entity_graph":
+        if not isinstance(args.get("entity_name"), str):
+            raise ValueError("entity_name обязателен")
+        r = jsonable_encoder(agent.explore_graph(
+            GraphExploreRequest(entity=args["entity_name"], hops=args.get("hops", 2)), ctx, db))
+        return _fmt_graph(r), r
     if name == "list_sources":
         r = jsonable_encoder(agent.list_sources(ctx, db))
         text = "\n".join(f"- {s['name']} (id={s['id']}, {s['type']}, документов {s['documents']}, "
@@ -218,8 +265,10 @@ def mcp_endpoint(request: Request, payload: Any = Body(None), db: Session = Depe
     auth = request.headers.get("authorization", "")
     api_key = request.headers.get("x-api-key") or (auth[7:].strip() if auth.lower().startswith("bearer ") else None)
     try:
-        ctx = get_context(request, db, api_key, request.headers.get("x-on-behalf-of"),
-                          request.headers.get("x-client-id") or "mcp", None)
+        ctx = get_context(request, db, x_api_key=api_key,
+                          x_on_behalf_of=request.headers.get("x-on-behalf-of"),
+                          x_client_id=request.headers.get("x-client-id") or "mcp", authorization=None,
+                          x_user_id=request.headers.get("x-user-id"))
     except HTTPException as exc:
         return JSONResponse(_err(None, -32001, str(exc.detail)), status_code=exc.status_code,
                             headers={"WWW-Authenticate": 'Bearer realm="rag-hub"'} if exc.status_code == 401 else None)

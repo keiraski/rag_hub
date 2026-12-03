@@ -43,7 +43,8 @@ def test_bearer_auth_and_handshake(client):
 def test_tools_list(client):
     tools = rpc(client, "tools/list", {}, agent()).json()["result"]["tools"]
     names = {t["name"] for t in tools}
-    assert names == {"ask_knowledge", "search_knowledge", "get_document", "list_sources", "whoami", "submit_feedback"}
+    assert names == {"ask_knowledge", "search_knowledge", "explore_entity_graph", "get_document_section",
+                     "list_sources", "whoami", "submit_feedback"}
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
 
 
@@ -75,23 +76,33 @@ def test_policy_enforced_over_mcp(client):
     s_ivan = tool(client, "search_knowledge", {"query": "архитектура платёжного сервиса ledger Kafka", "top_k": 10},
                   agent("ivan.petrov"))
     assert not any("ADR-001" in h["title"] for h in s_ivan["structuredContent"]["results"])
-    assert s_ivan["structuredContent"]["hidden_by_policy"] > 0
     s_maria = tool(client, "search_knowledge", {"query": "архитектура платёжного сервиса ledger Kafka"},
                    agent("maria.ivanova"))
+    assert s_maria["structuredContent"]["strategy"] == "tri_hybrid"
     adr = next(h for h in s_maria["structuredContent"]["results"] if "ADR-001" in h["title"])
-    denied = tool(client, "get_document", {"document_id": adr["document_id"]}, agent("ivan.petrov"))
+    denied = tool(client, "get_document_section", {"document_id": adr["document_id"]}, agent("ivan.petrov"))
     assert denied["isError"] is True and "403" in denied["content"][0]["text"]
-    ok = tool(client, "get_document", {"document_id": adr["document_id"]}, agent("maria.ivanova"))
+    ok = tool(client, "get_document_section", {"document_id": adr["document_id"], "version": 1},
+              agent("maria.ivanova"))
     assert ok["isError"] is False and "[API_KEY]" in ok["content"][0]["text"]
     guest = tool(client, "ask_knowledge", {"question": "Как оформить отпуск?"}, agent("guest"))
     assert guest["structuredContent"]["status"] == "denied"
+    gs = tool(client, "search_knowledge", {"query": "отпуск"}, agent("guest"))
+    assert gs["structuredContent"]["results"] == [] and gs["structuredContent"]["policy"]["decision"] == "deny"
     who = tool(client, "whoami", {}, agent("guest"))
     assert who["structuredContent"]["sources"] == []
 
 
+def test_graph_tool(client):
+    g = tool(client, "explore_entity_graph", {"entity_name": "ADR-001", "hops": 2}, agent("maria.ivanova"))
+    assert g["isError"] is False and g["structuredContent"]["nodes"]
+    none = tool(client, "explore_entity_graph", {"entity_name": "ADR-001"}, agent("ivan.petrov"))
+    assert none["structuredContent"]["nodes"] == []  # сущность только в закрытом для Ивана документе
+
+
 def test_admin_key_cannot_read_via_mcp(client):
     r = tool(client, "ask_knowledge", {"question": "Как оформить отпуск?"}, ADMIN)
-    assert r["structuredContent"]["status"] == "denied"
+    assert r["isError"] is True and "admin_content_isolation" in r["content"][0]["text"]
 
 
 def test_mcp_calls_are_audited(client):

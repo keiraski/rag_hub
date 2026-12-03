@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { call, CLASS_LABEL } from "../api";
+import { call } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, ClassBadge, ErrorBox, MaskedText, StatusBadge } from "../ui";
+import { Badge, Btn, ErrorBox, MaskedText, StatusBadge } from "../ui";
 
 const SUGGESTIONS = [
   "За сколько дней подавать заявку на отпуск?",
@@ -50,11 +50,7 @@ function AnswerBlock({ msg, onFeedback }: { msg: Msg; onFeedback: (useful: boole
     <div className="stack gap-s">
       <div className="row gap-xs wrap">
         <StatusBadge value={r.status} />
-        {r.hidden_by_policy > 0 && (
-          <Badge kind="warning" title="Релевантные фрагменты, которые политика доступа не показала этому пользователю">
-            🔒 скрыто политикой: {r.hidden_by_policy}
-          </Badge>
-        )}
+        {r.strategy && <Badge kind={r.strategy === "bm25_graph_fallback" ? "warning" : "info"}>{r.strategy}</Badge>}
         {r.model && <Badge>{r.model}</Badge>}
         <Badge>{r.latency_ms} мс</Badge>
         {r.usage?.total_tokens ? <Badge>{r.usage.total_tokens} ток.</Badge> : null}
@@ -71,9 +67,11 @@ function AnswerBlock({ msg, onFeedback }: { msg: Msg; onFeedback: (useful: boole
                 <span className="cite static">{c.n}</span>
                 <div className="grow">
                   <b>{c.title}</b>
-                  {c.heading && <span className="muted"> › {c.heading}</span>}
+                  {c.section_path && <span className="muted"> › {c.section_path}</span>}
                   <div className="muted small">
                     {c.source}
+                    {c.page_number && <> · стр. {c.page_number}</>}
+                    {c.version && <> · версия {c.version}</>}
                     {c.url && (
                       <>
                         {" · "}
@@ -116,6 +114,8 @@ function AnswerBlock({ msg, onFeedback }: { msg: Msg; onFeedback: (useful: boole
   );
 }
 
+const CHANNEL_LABEL: Record<string, string> = { bm25: "BM25", vector: "вектор", graph: "граф" };
+
 function SearchBlock({ msg }: { msg: Msg }) {
   const r = msg.res;
   if (msg.error) return <ErrorBox error={msg.error} />;
@@ -123,23 +123,43 @@ function SearchBlock({ msg }: { msg: Msg }) {
   return (
     <div className="stack gap-s">
       <div className="row gap-xs wrap">
-        <Badge kind="info">гибридный поиск: BM25 + вектор → RRF → rerank</Badge>
-        {r.hidden_by_policy > 0 && <Badge kind="warning">🔒 скрыто политикой: {r.hidden_by_policy}</Badge>}
+        <Badge kind={r.strategy === "bm25_graph_fallback" ? "warning" : "info"} title={r.fallback_reason || "BM25 + вектор + граф сущностей → RRF → rerank"}>
+          {r.strategy}
+        </Badge>
+        <StatusBadge value={r.policy?.decision === "deny" ? "deny" : "allow"} />
+        <span className="muted small">{r.policy?.reason}</span>
         <Badge>{r.latency_ms} мс</Badge>
       </div>
-      {r.results.length === 0 && <div className="muted">Ничего не найдено в доступных источниках.</div>}
+      {r.results.length === 0 && <div className="muted">Ничего не найдено в доступных вам документах.</div>}
       {r.results.map((h: any, i: number) => (
         <div className="citation" key={h.chunk_id}>
           <div className="row between gap-s">
             <span className="cite static">{i + 1}</span>
             <div className="grow">
               <b>{h.title}</b>
-              {h.heading && <span className="muted"> › {h.heading}</span>}
-              <div className="muted small row gap-xs">
-                {h.source_name} <ClassBadge value={h.classification} />
+              {h.section_path && <span className="muted"> › {h.section_path}</span>}
+              <div className="muted small row gap-xs wrap">
+                {h.source_name}
+                {h.page_number && <span>стр. {h.page_number}</span>}
+                <span>v{h.version}</span>
+                {h.channels.map((c: string) => (
+                  <Badge key={c} title={`ранг в канале: ${h.ranks[c]}`}>
+                    {CHANNEL_LABEL[c] || c} #{h.ranks[c]}
+                  </Badge>
+                ))}
                 <span className="mono">BM25 {h.bm25_score.toFixed(2)}</span>
                 <span className="mono">cos {h.vector_similarity == null ? "—" : h.vector_similarity.toFixed(2)}</span>
+                {h.graph_depth != null && <span className="mono">граф: шаг {h.graph_depth}</span>}
               </div>
+              {h.entities?.length > 0 && (
+                <div className="chips-inline small">
+                  {h.entities.map((e: any) => (
+                    <span key={e.entity} className="badge badge-neutral" title={e.type}>
+                      ◇ {e.entity}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
             <ScoreBar value={h.score} />
           </div>
@@ -183,7 +203,7 @@ export default function ChatPage() {
       const res =
         mode === "answer"
           ? await call("/api/v1/answer", { key, body: { question } })
-          : await call("/api/v1/search", { key, body: { query: question, top_k: 6 } });
+          : await call("/api/v1/retrieve", { key, body: { query: question, top_k: 6 } });
       setMsgs((m) => m.map((x) => (x.id === id ? { ...x, res } : x)));
     } catch (error) {
       setMsgs((m) => m.map((x) => (x.id === id ? { ...x, error } : x)));
@@ -228,17 +248,15 @@ export default function ChatPage() {
                   <strong>Нет доступа ни к одному источнику</strong>
                   <span>
                     deny-by-default: {session.persona === "admin"
-                      ? "администратор получает содержимое только через отдельную роль доступа."
-                      : "пока роль доступа не назначена, знания не видны."}
+                      ? "администратор изолирован от содержимого (admin_content_isolation) — нужна отдельная роль чтения."
+                      : "пока нет разрешений в ACL, знания не видны."}
                   </span>
                 </div>
               )}
               {me.sources.map((s: any) => (
                 <div key={s.source_id} className="perm-row">
                   <span className="grow">{s.name}</span>
-                  <span className="muted small" title={`до уровня «${CLASS_LABEL[s.max_classification]}»`}>
-                    ≤ <ClassBadge value={s.max_classification} />
-                  </span>
+                  <span className="muted small">{s.documents} док. · {s.actions.join(", ")}</span>
                 </div>
               ))}
             </div>

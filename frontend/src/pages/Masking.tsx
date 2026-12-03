@@ -15,7 +15,7 @@ const ACTIONS: Record<string, { label: string; param?: string; hint?: string }> 
   hash: { label: "Хеширование (HMAC)", hint: "[ТИП#a1b2c3d4e5]" },
   remove: { label: "Полное удаление" },
 };
-const SCOPES: Record<string, string> = { both: "индексация и выдача", index: "только индексация", output: "только выдача" };
+const SCOPES: Record<string, string> = { both: "выдача + очистка индекса", output: "только выдача (на лету)", index: "только очистка индекса" };
 
 type Rule = {
   id?: string;
@@ -32,6 +32,9 @@ type Rule = {
   validator: string | null;
   enabled: boolean;
   is_preset?: boolean;
+  flag_code: string;
+  is_global_safety_net: boolean;
+  severity_if_unflagged: string;
 };
 
 const NEW_RULE: Rule = {
@@ -46,6 +49,9 @@ const NEW_RULE: Rule = {
   exceptions: [],
   validator: null,
   enabled: true,
+  flag_code: "TICKET_ID",
+  is_global_safety_net: false,
+  severity_if_unflagged: "orange",
 };
 
 function useDebounced<T>(value: T, ms = 300) {
@@ -116,7 +122,7 @@ export default function MaskingPage() {
         ? await call(`/api/v1/admin/masking/rules/${rule.id}`, { key, method: "PATCH", body: { ...body, name: undefined } })
         : await call("/api/v1/admin/masking/rules", { key, body });
       setRule(r);
-      setSaved("Правило сохранено и действует сразу — для новых запросов и следующей индексации.");
+      setSaved("Правило сохранено и действует сразу: маскирование выполняется на лету при выдаче, переиндексация не нужна.");
       rules.reload();
     } catch (e) {
       setError(e);
@@ -139,10 +145,8 @@ export default function MaskingPage() {
     setSaved(null);
     setRule({ ...rule, ...p });
   };
-  const hits = (name: string) => {
-    const s = stats.data?.[name];
-    return s ? Object.values(s).reduce((a: number, b: any) => a + b, 0) : 0;
-  };
+  const hits = (name: string) => stats.data?.[name]?.total || 0;
+  const unflagged = (name: string) => stats.data?.[name]?.unflagged || 0;
 
   return (
     <div className="masking">
@@ -158,10 +162,17 @@ export default function MaskingPage() {
             <div className="grow">
               <b>{r.name}</b> {r.is_preset && <span className="muted small">пресет</span>}
               <div className="muted small">
-                {r.entity_type} · {ACTIONS[r.action]?.label} · приоритет {r.priority}
+                <span className="mono">{r.flag_code}</span> · {ACTIONS[r.action]?.label} · приоритет {r.priority}
+              </div>
+              <div className="muted small">
+                {r.is_global_safety_net ? `страховка: без флага → ${r.severity_if_unflagged === "red" ? "🔴" : "🟠"}` : "только по флагу документа"}
               </div>
             </div>
-            {hits(r.name) > 0 && <Badge kind="warning" title="срабатываний за 7 дней">{hits(r.name)}</Badge>}
+            {hits(r.name) > 0 && (
+              <Badge kind={unflagged(r.name) ? "warning" : "good"} title={`за 7 дней: всего ${hits(r.name)}, без флага ${unflagged(r.name)}`}>
+                {hits(r.name)}
+              </Badge>
+            )}
           </div>
         ))}
       </Card>
@@ -186,8 +197,8 @@ export default function MaskingPage() {
             <Field label="Имя">
               <input value={rule.name} disabled={!!rule.id} onChange={(e) => set({ name: e.target.value })} placeholder="ticket_id" />
             </Field>
-            <Field label="Тип сущности">
-              <input value={rule.entity_type} onChange={(e) => set({ entity_type: e.target.value.toUpperCase() })} />
+            <Field label="Флаг чувствительности" hint="flag_code: PII_*, FIN_*, SECRETS_*">
+              <input className="mono" value={rule.flag_code} onChange={(e) => set({ flag_code: e.target.value.toUpperCase(), entity_type: e.target.value.toUpperCase() })} />
             </Field>
             <Field label="Приоритет" hint="больше — применяется раньше">
               <input type="number" value={rule.priority} onChange={(e) => set({ priority: Number(e.target.value) })} />
@@ -241,12 +252,24 @@ export default function MaskingPage() {
             <Field label="Исключения" hint="regex по одному на строку; совпадения, подходящие под исключение, не маскируются">
               <textarea rows={2} className="mono" value={rule.exceptions.join("\n")} onChange={(e) => set({ exceptions: e.target.value.split("\n") })} />
             </Field>
-            <Field label="Валидатор">
-              <select value={rule.validator || ""} onChange={(e) => set({ validator: e.target.value || null })}>
-                <option value="">нет</option>
-                <option value="luhn">Алгоритм Луна (номера карт)</option>
-              </select>
-            </Field>
+            <div className="stack gap-xs">
+              <Field label="Валидатор">
+                <select value={rule.validator || ""} onChange={(e) => set({ validator: e.target.value || null })}>
+                  <option value="">нет</option>
+                  <option value="luhn">Алгоритм Луна (номера карт)</option>
+                </select>
+              </Field>
+              <label className="check">
+                <input type="checkbox" checked={rule.is_global_safety_net} onChange={(e) => set({ is_global_safety_net: e.target.checked })} />
+                Глобальная страховка: маскировать даже без флага на документе
+              </label>
+              <Field label="Уровень угрозы, если флага нет">
+                <select value={rule.severity_if_unflagged} onChange={(e) => set({ severity_if_unflagged: e.target.value })} disabled={!rule.is_global_safety_net}>
+                  <option value="orange">🟠 требует внимания (ПДн)</option>
+                  <option value="red">🔴 угроза (секреты, карты, токены)</option>
+                </select>
+              </Field>
+            </div>
           </div>
           <ErrorBox error={error} />
           {saved && <div className="alert alert-ok">{saved}</div>}

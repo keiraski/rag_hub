@@ -1,8 +1,8 @@
 """Обфускация чувствительных данных по regex-правилам.
 
-Два рубежа: stage="index" (до чанкинга/эмбеддингов) и stage="output" (вопрос, фрагменты,
-ответ LLM). Исходные значения никогда не попадают в результат: хиты содержат только
-правило, позицию и действие.
+Исходный текст хранится полностью; маскирование применяется на лету: stage="output" (вопрос,
+фрагменты, документ, ответ LLM) и stage="index" (очищенная копия search_text для BM25/эмбеддингов/графа).
+Исходные значения никогда не попадают в результат: хиты содержат только правило, позицию и действие.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import regex
 
-ACTIONS = ("mask_tail", "remove", "label", "hash", "template")
+ACTIONS = ("mask_tail", "remove", "label", "hash", "template")  # remove = redact в терминах спецификации
 SCOPES = ("index", "output", "both")
 _FLAG_MAP = {"i": regex.IGNORECASE, "m": regex.MULTILINE, "s": regex.DOTALL, "x": regex.VERBOSE}
 
@@ -32,6 +32,10 @@ class RuleSpec:
     enabled: bool = True
     id: str | None = None
     description: str | None = None
+    flag_code: str = "CUSTOM"
+    is_global_safety_net: bool = True
+    severity_if_unflagged: str = "orange"
+    owner_doc_id: str | None = None
 
 
 @dataclass
@@ -41,6 +45,8 @@ class Hit:
     action: str
     start: int
     end: int
+    flag_code: str = "CUSTOM"
+    rule_id: str | None = None
 
     def as_dict(self) -> dict:
         # значение совпадения намеренно не включаем
@@ -168,7 +174,8 @@ class MaskingEngine:
         for start, end, rule in spans:
             out.append(text[pos:start])
             out.append(self._replacement(rule.spec, text[start:end]))
-            hits.append(Hit(rule.spec.name, rule.spec.entity_type, rule.spec.action, start, end))
+            hits.append(Hit(rule.spec.name, rule.spec.entity_type, rule.spec.action, start, end,
+                            rule.spec.flag_code, rule.spec.id))
             pos = end
         out.append(text[pos:])
         return MaskResult("".join(out), hits, errors)

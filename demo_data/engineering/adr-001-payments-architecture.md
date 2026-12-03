@@ -1,6 +1,7 @@
 ---
 title: ADR-001. Архитектура платёжного сервиса
 labels: adr, payments, architecture
+flags: SECRETS_API_KEY
 ---
 # ADR-001. Архитектура платёжного сервиса
 

@@ -1,6 +1,6 @@
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg17
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-raghub}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raghub}
@@ -8,7 +8,8 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-raghub} -d ${POSTGRES_DB:-raghub}"]
       interval: 3s
@@ -29,11 +30,13 @@ services:
     volumes:
       - ./demo_data:/app/demo_data:ro
       - ./certs:/app/certs:ro
+      - models:/app/models   # multilingual-e5-small скачивается один раз (~120 МБ), дальше — офлайн
+    security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s
       timeout: 3s
-      retries: 30
+      retries: 60
 
   web:
     build: ./frontend
@@ -41,7 +44,9 @@ services:
       api:
         condition: service_healthy
     ports:
-      - "${WEB_PORT:-3000}:80"
+      - "${WEB_PORT:-3000}:8080"
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   pgdata:
+  models:

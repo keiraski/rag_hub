@@ -17,7 +17,8 @@ def test_login_personas(client):
     assert adm["persona"] == "admin" and "manage_users" in adm["admin_actions"]
     sec = login(client, "secops").json()
     assert sec["persona"] == "secops" and "manage_users" not in sec["admin_actions"]
-    assert {"manage_masking", "manage_policies", "view_audit"} <= set(sec["admin_actions"])
+    assert {"manage_masking", "view_audit", "view_security", "view_denied_demand"} <= set(sec["admin_actions"])
+    assert "manage_acl" not in sec["admin_actions"] and "manage_acl" in adm["admin_actions"]
     ivan = login(client, "ivan.petrov").json()
     assert ivan["persona"] == "user" and ivan["admin_actions"] == []
     me = client.get("/api/v1/me", headers=bearer(ivan["token"])).json()
@@ -69,30 +70,6 @@ def test_user_management_by_admin(client):
                         json={"roles": ["user"]}).status_code == 400
     assert client.delete(f"/api/v1/admin/principals/{uid}", headers=ADMIN).status_code == 200
     assert login(client, "olga.test", "secret2").status_code == 401
-
-
-def test_simple_access_matrix(client):
-    m = client.get("/api/v1/admin/policy/access", headers=SECOPS).json()
-    emp = next(r for r in m["roles"] if r["name"] == "employee")
-    eng_src = next(s for s in m["sources"] if s["name"] == "Инженерная документация")
-    assert emp["levels"][eng_src["id"]] is None and "ivan.petrov" in emp["members"]
-    assert {r["name"] for r in m["system_roles"]} >= {"platform_admin", "security_officer", "user"}
-    q = {"query": "архитектура платёжного сервиса ledger Kafka", "top_k": 10}
-    before = client.post("/api/v1/search", json=q, headers=agent("ivan.petrov")).json()
-    assert not any("ADR-001" in h["title"] for h in before["results"])
-    body = {"role_id": emp["id"], "source_id": eng_src["id"], "level": "confidential"}
-    assert client.put("/api/v1/admin/policy/access", headers=SECOPS, json=body).status_code == 200
-    try:
-        after = client.post("/api/v1/search", json=q, headers=agent("ivan.petrov")).json()
-        assert any("ADR-001" in h["title"] for h in after["results"])  # агент сразу получил права пользователя
-    finally:
-        client.put("/api/v1/admin/policy/access", headers=SECOPS, json={**body, "level": None})
-    again = client.post("/api/v1/search", json=q, headers=agent("ivan.petrov")).json()
-    assert not any("ADR-001" in h["title"] for h in again["results"])
-    sysrole = next(r for r in m["system_roles"] if r["name"] == "platform_admin")
-    assert client.put("/api/v1/admin/policy/access", headers=SECOPS,
-                      json={**body, "role_id": sysrole["id"]}).status_code == 400
-    assert client.put("/api/v1/admin/policy/access", headers=agent("ivan.petrov"), json=body).status_code == 403
 
 
 def test_agent_without_user_has_no_rights(client):

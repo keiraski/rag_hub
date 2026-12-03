@@ -28,3 +28,4 @@ Thumbs.db
 # local tooling
 .claude/
 *.tsbuildinfo
+backend/models/

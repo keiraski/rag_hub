@@ -1,24 +1,28 @@
 import { useState } from "react";
-import { PERSONA_ICON, call, CLASSIFICATIONS, CLASS_LABEL, fmtDate, useLoad } from "../api";
+import { PERSONA_ICON, call, fmtDate, useLoad } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, Card, ClassBadge, ErrorBox, Field, Loading, Modal } from "../ui";
+import { Badge, Btn, Card, Empty, ErrorBox, Field, Loading, Modal } from "../ui";
 
-// Персона = системная роль (что человек делает в консоли). Доступ к содержимому — только через роли доступа.
+// Роль в консоли = системная роль (что человек делает). Содержимое знаний — только через правила ACL.
 const PERSONAS = [
   { id: "user", role: "user", label: "Пользователь", hint: "работает через агента в рамках своих прав" },
-  { id: "secops", role: "security_officer", label: "ИБ-специалист", hint: "маскирование, политики, аудит" },
-  { id: "admin", role: "platform_admin", label: "Администратор платформы", hint: "источники, агенты, пользователи, роли" },
-  { id: "owner", role: "knowledge_owner", label: "Владелец знаний", hint: "источники и каталог" },
+  { id: "secops", role: "security_officer", label: "ИБ-специалист", hint: "DLP, аудит, Светофор, заявки на флаги" },
+  { id: "admin", role: "platform_admin", label: "Администратор платформы", hint: "источники, пользователи, агенты, ACL" },
+  { id: "owner", role: "knowledge_owner", label: "Владелец знаний", hint: "свои документы: права, флаги, regex" },
 ];
-const SYSTEM_ROLES = PERSONAS.map((p) => p.role);
 
 const ACTION_LABEL: Record<string, string> = {
   manage_sources: "источники",
   manage_users: "пользователи и агенты",
-  manage_policies: "политики доступа",
-  manage_masking: "маскирование",
+  manage_acl: "ACL",
+  manage_flags: "флаги",
+  manage_masking: "DLP-правила",
+  upload_documents: "загрузка файлов",
   view_catalog: "каталог",
-  view_audit: "аудит и мониторинг",
+  view_metrics: "KPI",
+  view_audit: "аудит",
+  view_security: "Светофор ИБ",
+  view_denied_demand: "Denied Demand",
 };
 
 function useApi() {
@@ -26,27 +30,27 @@ function useApi() {
   return (path: string, opts: any = {}) => call(path, { key, ...opts });
 }
 
-// ---------------- Доступ к знаниям ----------------
+// ---------------- Доступ к знаниям: матрица allow/deny ----------------
 
 function AccessMatrix() {
   const { key, can } = useSettings();
   const api = useApi();
-  const m = useLoad<any>(() => api("/api/v1/admin/policy/access"), [key]);
+  const m = useLoad<any>(() => api("/api/v1/admin/acl/matrix"), [key]);
   const [error, setError] = useState<any>(null);
   const [saving, setSaving] = useState<string | null>(null);
   const [role, setRole] = useState({ name: "", description: "" });
-  const editable = can("manage_policies");
+  const editable = can("manage_acl");
 
   if (m.error) return <ErrorBox error={m.error} />;
   if (!m.data) return <Loading />;
   const d = m.data;
 
-  const setLevel = async (roleId: string, sourceId: string, level: string) => {
-    setSaving(roleId + sourceId);
+  const setCell = async (sub: any, sourceId: string, effect: string) => {
+    setSaving(sub.id + sourceId);
     setError(null);
     try {
-      const r = await api("/api/v1/admin/policy/access", { method: "PUT", body: { role_id: roleId, source_id: sourceId, level: level || null } });
-      m.setData({ ...d, roles: d.roles.map((x: any) => (x.id === roleId ? { ...x, levels: r.levels } : x)) });
+      await api("/api/v1/admin/acl/cell", { method: "PUT", body: { subject_type: sub.type, subject: sub.name, source_id: sourceId, effect: effect || null } });
+      await m.reload();
     } catch (e) {
       setError(e);
     } finally {
@@ -63,7 +67,7 @@ function AccessMatrix() {
     }
   };
   const delRole = async (r: any) => {
-    if (!confirm(`Удалить роль доступа «${r.name}»? Её участники потеряют этот доступ.`)) return;
+    if (!confirm(`Удалить роль «${r.name}»? Её правила ACL будут удалены.`)) return;
     try {
       await api(`/api/v1/admin/roles/${r.id}`, { method: "DELETE" });
       m.reload();
@@ -74,20 +78,19 @@ function AccessMatrix() {
 
   return (
     <div className="stack">
-      <Card
-        title="Кто какие знания видит"
-        actions={<span className="muted small">строка — роль доступа, столбец — источник; по умолчанию доступа нет</span>}
-      >
+      <Card title="Кто какие знания видит" actions={<span className="muted small">deny-by-default · явный запрет сильнее разрешения</span>}>
         <p className="muted small">
-          Уровень в ячейке — потолок классификации: участники роли ищут, читают и получают ответы по документам источника <b>до этого уровня
-          включительно</b>. Агент своих прав не имеет — он берёт права пользователя, от имени которого действует.
+          Ячейка — правило на источник для поиска и чтения: разрешить, запретить или ничего (нет доступа). Запреты на отдельные документы
+          задаются в карточке документа (владелец или администратор). Владелец документа видит свои документы. Агент своих прав не имеет —
+          действует с правами пользователя. Роли <span className="mono">platform_admin</span> и <span className="mono">security_officer</span>{" "}
+          изолированы от содержимого и в матрице не участвуют.
         </p>
         <ErrorBox error={error} />
         <div className="matrix-wrap">
           <table className="table access">
             <thead>
               <tr>
-                <th>Роль доступа</th>
+                <th>Роль / пользователь</th>
                 {d.sources.map((s: any) => (
                   <th key={s.id}>
                     {s.name}
@@ -99,52 +102,48 @@ function AccessMatrix() {
               </tr>
             </thead>
             <tbody>
-              {d.roles.length === 0 && (
-                <tr>
-                  <td colSpan={d.sources.length + 3} className="muted">
-                    Ролей доступа нет — содержимое не видит никто.
-                  </td>
-                </tr>
-              )}
-              {d.roles.map((r: any) => (
-                <tr key={r.id}>
-                  <th title={r.description || undefined}>
-                    {r.name}
-                    {r.description && <div className="muted small role-desc">{r.description}</div>}
+              {d.subjects.map((sub: any) => (
+                <tr key={sub.type + sub.id}>
+                  <th title={sub.description || undefined}>
+                    {sub.type === "user" ? "👤 " : ""}
+                    {sub.name} {sub.is_system && <Badge>системная</Badge>}
+                    {sub.description && <div className="muted small role-desc">{sub.description}</div>}
+                    {sub.document_rules > 0 && <div className="muted small">+ правил на документы: {sub.document_rules}</div>}
                   </th>
                   {d.sources.map((s: any) => {
-                    const lvl = r.levels[s.id] || "";
+                    const eff = sub.cells[s.id]?.effect || "";
                     return (
                       <td key={s.id}>
                         {editable ? (
                           <select
-                            className={`level-select ${lvl ? "" : "lvl-none"}`}
-                            value={lvl}
-                            disabled={saving === r.id + s.id}
-                            onChange={(e) => setLevel(r.id, s.id, e.target.value)}
-                            aria-label={`${r.name} × ${s.name}`}
+                            className={`cell-select ${eff}`}
+                            value={eff}
+                            disabled={saving === sub.id + s.id}
+                            onChange={(e) => setCell(sub, s.id, e.target.value)}
+                            aria-label={`${sub.name} × ${s.name}`}
                           >
-                            <option value="">— нет доступа</option>
-                            {CLASSIFICATIONS.map((c) => (
-                              <option key={c} value={c}>
-                                ≤ {CLASS_LABEL[c]}
-                              </option>
-                            ))}
+                            <option value="">— нет правила</option>
+                            <option value="allow">✓ разрешить</option>
+                            <option value="deny">⛔ запретить</option>
                           </select>
-                        ) : lvl ? (
-                          <ClassBadge value={lvl} />
+                        ) : eff ? (
+                          <Badge kind={eff === "allow" ? "good" : "critical"}>{eff === "allow" ? "✓ разрешено" : "⛔ запрещено"}</Badge>
                         ) : (
                           <span className="muted">—</span>
                         )}
                       </td>
                     );
                   })}
-                  <td className="small">{r.members.length ? r.members.join(", ") : <span className="muted">никого</span>}</td>
+                  <td className="small">
+                    {sub.type === "role" ? sub.members.join(", ") || <span className="muted">никого</span> : <span className="muted">личное правило</span>}
+                  </td>
                   {editable && (
                     <td>
-                      <Btn kind="ghost" small onClick={() => delRole(r)}>
-                        Удалить
-                      </Btn>
+                      {sub.type === "role" && !sub.is_system && (
+                        <Btn kind="ghost" small onClick={() => delRole(sub)}>
+                          Удалить
+                        </Btn>
+                      )}
                     </td>
                   )}
                 </tr>
@@ -162,33 +161,48 @@ function AccessMatrix() {
           </div>
         )}
       </Card>
+      <SystemRoles />
+    </div>
+  );
+}
 
-      <Card title="Роли консоли (системные)" actions={<span className="muted small">не дают доступа к содержимому</span>}>
-        <table className="table compact">
-          <thead>
-            <tr>
-              <th>Роль</th>
-              <th>Что может</th>
-              <th>Участники</th>
-            </tr>
-          </thead>
-          <tbody>
-            {d.system_roles.map((r: any) => (
+function SystemRoles() {
+  const { key } = useSettings();
+  const api = useApi();
+  const roles = useLoad<any[]>(() => api("/api/v1/admin/roles"), [key]);
+  if (!roles.data) return null;
+  return (
+    <Card title="Роли консоли (системные)" actions={<span className="muted small">разделение обязанностей по спецификации</span>}>
+      <table className="table compact">
+        <thead>
+          <tr>
+            <th>Роль</th>
+            <th>Что может</th>
+            <th>Содержимое знаний</th>
+            <th className="num">Участников</th>
+          </tr>
+        </thead>
+        <tbody>
+          {roles.data
+            .filter((r) => r.is_system)
+            .map((r) => (
               <tr key={r.id}>
                 <td>
                   <b>{PERSONAS.find((p) => p.role === r.name)?.label || r.name}</b>
                   <div className="muted small mono">{r.name}</div>
                 </td>
                 <td className="small">
-                  {r.admin_actions.length ? r.admin_actions.map((a: string) => <Badge key={a}>{ACTION_LABEL[a] || a}</Badge>) : "вопросы через агента"}
+                  <span className="chips-inline">
+                    {r.admin_actions.length ? r.admin_actions.map((a: string) => <Badge key={a}>{ACTION_LABEL[a] || a}</Badge>) : "вопросы через агента"}
+                  </span>
                 </td>
-                <td className="small">{r.members.join(", ") || <span className="muted">—</span>}</td>
+                <td className="small">{r.content_isolated ? <Badge kind="critical">изолирована</Badge> : "по ACL"}</td>
+                <td className="num">{r.members}</td>
               </tr>
             ))}
-          </tbody>
-        </table>
-      </Card>
-    </div>
+        </tbody>
+      </table>
+    </Card>
   );
 }
 
@@ -299,13 +313,13 @@ function Users() {
   const { key, can, session } = useSettings();
   const api = useApi();
   const ps = useLoad<any[]>(() => api("/api/v1/admin/principals"), [key]);
-  const access = useLoad<any>(() => api("/api/v1/admin/policy/access"), [key]);
+  const roles = useLoad<any[]>(() => api("/api/v1/admin/roles"), [key]);
   const [edit, setEdit] = useState<any>(null);
   const [error, setError] = useState<any>(null);
   const editable = can("manage_users");
 
   if (ps.error) return <ErrorBox error={ps.error} />;
-  if (!ps.data || !access.data) return <Loading />;
+  if (!ps.data || !roles.data) return <Loading />;
   const users = ps.data.filter((p) => p.kind === "user");
 
   const remove = async (u: any) => {
@@ -375,7 +389,7 @@ function Users() {
           </tbody>
         </table>
       </div>
-      {edit && <UserEditor user={edit} accessRoles={access.data.roles} onClose={() => setEdit(null)} onSaved={ps.reload} />}
+      {edit && <UserEditor user={edit} accessRoles={roles.data.filter((r) => !r.is_system)} onClose={() => setEdit(null)} onSaved={ps.reload} />}
     </Card>
   );
 }
@@ -499,37 +513,32 @@ function Agents() {
   );
 }
 
-// ---------------- Проверка доступа ----------------
+// ---------------- Симулятор доступа ----------------
 
 function AccessCheck() {
   const { key } = useSettings();
   const api = useApi();
   const ps = useLoad<any[]>(() => api("/api/v1/admin/principals"), [key]);
   const [user, setUser] = useState("");
+  const [action, setAction] = useState("read");
   const [res, setRes] = useState<any>(null);
   const [error, setError] = useState<any>(null);
 
-  const check = async (name: string) => {
+  const check = async (name: string, act = action) => {
     setUser(name);
     setRes(null);
     setError(null);
     if (!name) return;
     try {
-      setRes(await api("/api/v1/admin/policy/check", { body: { principal: name, action: "read" } }));
+      setRes(await api("/api/v1/admin/acl/check", { body: { user: name, action: act } }));
     } catch (e) {
       setError(e);
     }
   };
 
-  const bySource: Record<string, { source: string; level: string; actions: string[] }> = {};
-  for (const e of res?.effective || []) {
-    const s = (bySource[e.source_id] ||= { source: e.source, level: e.max_classification, actions: [] });
-    s.actions.push(e.action);
-  }
-
   return (
-    <Card title="Что увидит пользователь через агента">
-      <div className="row gap-s">
+    <Card title="Симулятор: что увидит пользователь (и любой агент от его имени)">
+      <div className="row gap-s wrap">
         <select value={user} onChange={(e) => check(e.target.value)} aria-label="Пользователь">
           <option value="">— выберите пользователя —</option>
           {(ps.data || [])
@@ -540,38 +549,55 @@ function AccessCheck() {
               </option>
             ))}
         </select>
+        <select
+          value={action}
+          onChange={(e) => {
+            setAction(e.target.value);
+            if (user) check(user, e.target.value);
+          }}
+          aria-label="Действие"
+        >
+          <option value="read">чтение</option>
+          <option value="search">поиск</option>
+        </select>
       </div>
       <ErrorBox error={error || ps.error} />
       {res && (
         <div className="stack gap-s" style={{ marginTop: 12 }}>
-          {Object.keys(bySource).length === 0 ? (
-            <div className="alert alert-deny">
-              <strong>Нет доступа ни к одному источнику</strong>
-              <span>Любой агент от имени этого пользователя получит отказ (deny-by-default).</span>
-            </div>
-          ) : (
-            <table className="table compact">
-              <thead>
-                <tr>
-                  <th>Источник</th>
-                  <th>Документы до уровня</th>
-                </tr>
-              </thead>
-              <tbody>
-                {Object.entries(bySource).map(([sid, s]) => (
-                  <tr key={sid}>
-                    <td>{s.source}</td>
-                    <td>
-                      <ClassBadge value={s.level} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-          <div className="muted small">
-            Роли: {res.roles.join(", ") || "—"}. Права консоли: {res.admin_actions.map((a: string) => ACTION_LABEL[a] || a).join(", ") || "нет"}.
+          <div className="row gap-s wrap">
+            <Badge kind="good">разрешено: {res.allowed}</Badge>
+            <Badge kind="critical">запрещено: {res.denied}</Badge>
+            {res.admin_isolated && <Badge kind="warning">admin_content_isolation</Badge>}
+            <span className="muted small">роли: {res.roles.join(", ") || "—"}</span>
           </div>
+          {res.documents.length === 0 ? (
+            <Empty>Документов нет</Empty>
+          ) : (
+            <div className="matrix-wrap">
+              <table className="table compact">
+                <thead>
+                  <tr>
+                    <th>Документ</th>
+                    <th>Источник</th>
+                    <th>Решение</th>
+                    <th>Причина / правило</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {res.documents.map((d: any) => (
+                    <tr key={d.document_id}>
+                      <td className="small">{d.title}</td>
+                      <td className="small muted">{d.source}</td>
+                      <td>{d.allowed ? <Badge kind="good">allow</Badge> : <Badge kind="critical">deny</Badge>}</td>
+                      <td className="small">
+                        {d.reason} <span className="muted mono">{d.rule}</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </Card>

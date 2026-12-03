@@ -9,6 +9,7 @@ import PolicyPage from "./pages/Policy";
 import MaskingPage from "./pages/Masking";
 import DashboardPage from "./pages/Dashboard";
 import AuditPage from "./pages/Audit";
+import SecurityPage from "./pages/Security";
 
 type Ctx = { session: Session; key: string; logout: () => void; can: (...a: string[]) => boolean };
 const SessionCtx = createContext<Ctx>(null as any);
@@ -17,15 +18,16 @@ export const useSettings = () => useContext(SessionCtx);
 // какие разделы видит персона: по административным правам из сессии (сервер всё равно проверяет каждый запрос)
 const PAGES = [
   { id: "chat", label: "Чат-ассистент", icon: "💬", el: <ChatPage />, need: [] as string[] },
-  { id: "sources", label: "Источники", icon: "🔌", el: <SourcesPage />, need: ["manage_sources"] },
-  { id: "catalog", label: "Каталог знаний", icon: "📚", el: <CatalogPage />, need: ["view_catalog", "manage_sources"] },
-  { id: "policy", label: "Пользователи и доступ", icon: "🔐", el: <PolicyPage />, need: ["manage_policies", "manage_users"] },
-  { id: "masking", label: "Маскирование", icon: "🕶️", el: <MaskingPage />, need: ["manage_masking"] },
-  { id: "dashboard", label: "Мониторинг", icon: "📊", el: <DashboardPage />, need: ["view_audit", "view_catalog"] },
+  { id: "sources", label: "Источники", icon: "🔌", el: <SourcesPage />, need: ["manage_sources", "upload_documents"] },
+  { id: "catalog", label: "Каталог знаний", icon: "📚", el: <CatalogPage />, need: ["view_catalog", "manage_sources", "view_security"] },
+  { id: "policy", label: "Пользователи и доступ", icon: "🔐", el: <PolicyPage />, need: ["manage_acl", "manage_users", "view_security"] },
+  { id: "security", label: "Центр ИБ", icon: "🚦", el: <SecurityPage />, need: ["view_security"] },
+  { id: "masking", label: "DLP-правила", icon: "🕶️", el: <MaskingPage />, need: ["manage_masking"] },
+  { id: "dashboard", label: "Мониторинг", icon: "📊", el: <DashboardPage />, need: ["view_metrics", "view_audit"] },
   { id: "audit", label: "Журнал аудита", icon: "🧾", el: <AuditPage />, need: ["view_audit"] },
 ];
 
-const HOME: Record<string, string> = { admin: "sources", secops: "policy", owner: "catalog", user: "chat" };
+const HOME: Record<string, string> = { admin: "sources", secops: "security", owner: "catalog", user: "chat" };
 
 function useHash() {
   const [hash, setHash] = useState(() => window.location.hash.slice(1));

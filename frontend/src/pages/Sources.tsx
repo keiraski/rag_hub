@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { call, CLASSIFICATIONS, CLASS_LABEL, fmtDate, useLoad } from "../api";
+import { call, fmtDate, useLoad } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, Card, ClassBadge, Empty, ErrorBox, Field, Loading, Modal, StatusBadge } from "../ui";
+import { Badge, Btn, Card, Empty, ErrorBox, FLAG_LABEL, Field, Loading, Modal, StatusBadge } from "../ui";
 
 const TYPES = [
   { id: "notion", title: "Notion / Wiki", desc: "Страницы, доступные интеграции. Замена Confluence в рамках хакатона.", icon: "📝" },
@@ -21,7 +21,6 @@ type Form = {
   include_issues: boolean;
   path: string;
   schedule: string;
-  classification: string;
 };
 
 const EMPTY: Form = {
@@ -35,8 +34,63 @@ const EMPTY: Form = {
   include_issues: true,
   path: "",
   schedule: "manual",
-  classification: "internal",
 };
+
+/** Загрузка файлов с флагами чувствительности: владелец размечает данные в момент загрузки. */
+export function UploadBox({ sourceId, onDone }: { sourceId: string; onDone?: () => void }) {
+  const { key } = useSettings();
+  const [files, setFiles] = useState<FileList | null>(null);
+  const [flags, setFlags] = useState<string[]>([]);
+  const [res, setRes] = useState<any[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<any>(null);
+  const upload = async () => {
+    if (!files) return;
+    const form = new FormData();
+    Array.from(files).forEach((x) => form.append("files", x));
+    form.append("flags", flags.join(","));
+    setBusy(true);
+    setError(null);
+    try {
+      setRes(await call(`/api/v1/admin/sources/${sourceId}/upload`, { key, form }));
+      onDone?.();
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="upload-box stack gap-s">
+      <input type="file" multiple accept=".pdf,.docx,.md,.txt,.html,.htm" onChange={(e) => setFiles(e.target.files)} />
+      <Field label="Флаги чувствительности" hint="что содержат файлы; неразмеченные ПДн и секреты всё равно маскируются, но рождают инцидент ИБ">
+        <div className="chips-inline">
+          {Object.entries(FLAG_LABEL).map(([k, v]) => (
+            <label key={k} className="check small">
+              <input type="checkbox" checked={flags.includes(k)} onChange={(e) => setFlags(e.target.checked ? [...flags, k] : flags.filter((x) => x !== k))} />
+              {v}
+            </label>
+          ))}
+        </div>
+      </Field>
+      <div>
+        <Btn kind="primary" onClick={upload} disabled={!files?.length || busy}>
+          {busy ? "Индексирую…" : "Загрузить и проиндексировать"}
+        </Btn>
+      </div>
+      <ErrorBox error={error} />
+      {res && (
+        <ul className="small">
+          {res.map((r) => (
+            <li key={r.file}>
+              {r.file}: <StatusBadge value={r.status === "error" ? "error" : "done"} /> {r.status} {r.error && <span className="text-critical">{r.error}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 function toConfig(f: Form) {
   if (f.type === "github")
@@ -59,8 +113,6 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
   const [checking, setChecking] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [error, setError] = useState<any>(null);
-  const [files, setFiles] = useState<FileList | null>(null);
-  const [uploadRes, setUploadRes] = useState<any[] | null>(null);
   const timer = useRef<number>();
 
   const set = (patch: Partial<Form>) => setF((x) => ({ ...x, ...patch }));
@@ -97,7 +149,6 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
           type: f.type,
           config: toConfig(f),
           secret: f.secret || null,
-          default_classification: f.classification,
           schedule: f.schedule === "manual" ? null : f.schedule,
           sync_now: true,
         },
@@ -110,17 +161,6 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
         if (cur) setCreated(cur);
         if (cur && cur.status !== "syncing" && cur.status !== "new") window.clearInterval(timer.current);
       }, 1200);
-    } catch (e) {
-      setError(e);
-    }
-  };
-
-  const upload = async () => {
-    if (!files || !created) return;
-    const form = new FormData();
-    Array.from(files).forEach((x) => form.append("files", x));
-    try {
-      setUploadRes(await call("/api/v1/admin/sources/" + created.id + "/upload", { key, form }));
     } catch (e) {
       setError(e);
     }
@@ -218,19 +258,14 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
                   <option value="manual">Вручную</option>
                   <option value="hourly">Каждый час</option>
                   <option value="daily">Ежедневно</option>
+                  <option value="0 2 * * *">Каждую ночь в 02:00 (cron)</option>
                 </select>
               </Field>
-              <Field label="Классификация по умолчанию" hint="документ может переопределить её в YAML-шапке">
-                <select value={f.classification} onChange={(e) => set({ classification: e.target.value })}>
-                  {CLASSIFICATIONS.map((c) => (
-                    <option key={c} value={c}>
-                      {CLASS_LABEL[c]}
-                    </option>
-                  ))}
-                </select>
+              <Field label="Хранение секретов" hint="токен и настройки источника шифруются AES-256-GCM">
+                <input disabled value="🔒 зашифровано (MASTER_ENCRYPTION_KEY)" />
               </Field>
             </div>
-            <p className="muted small">После подключения источник недоступен никому (deny-by-default): выдайте права ролям на странице «Политика доступа».</p>
+            <p className="muted small">После подключения источник недоступен никому (deny-by-default): выдайте разрешения ролям на странице «Пользователи и доступ». Новые документы принадлежат вам (владелец).</p>
           </div>
         )}
 
@@ -272,23 +307,7 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
             <div className="muted small">
               Документов: {created.documents} · фрагментов: {created.chunks} · ошибок: {created.errors}
             </div>
-            {f.type === "files" && (
-              <div className="upload-box">
-                <input type="file" multiple accept=".pdf,.docx,.md,.txt,.html,.htm" onChange={(e) => setFiles(e.target.files)} />
-                <Btn kind="primary" onClick={upload} disabled={!files?.length}>
-                  Загрузить и проиндексировать
-                </Btn>
-                {uploadRes && (
-                  <ul className="small">
-                    {uploadRes.map((r) => (
-                      <li key={r.file}>
-                        {r.file}: <StatusBadge value={r.status === "error" ? "error" : "done"} /> {r.status}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
+            {f.type === "files" && <UploadBox sourceId={created.id} />}
           </div>
         )}
         <ErrorBox error={error} />
@@ -325,8 +344,10 @@ function Wizard({ onClose, onDone }: { onClose: () => void; onDone: () => void }
 }
 
 export default function SourcesPage() {
-  const { key } = useSettings();
+  const { key, can } = useSettings();
+  const admin = can("manage_sources");
   const [wizard, setWizard] = useState(false);
+  const [uploadTo, setUploadTo] = useState<any>(null);
   const [msg, setMsg] = useState<any>(null);
   const { data, error, loading, reload } = useLoad<any[]>(() => call("/api/v1/admin/sources", { key }), [key]);
 
@@ -346,19 +367,6 @@ export default function SourcesPage() {
     }
   };
 
-  const upload = (id: string) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.multiple = true;
-    input.accept = ".pdf,.docx,.md,.txt,.html,.htm";
-    input.onchange = () => {
-      const form = new FormData();
-      Array.from(input.files || []).forEach((f) => form.append("files", f));
-      act(() => call(`/api/v1/admin/sources/${id}/upload`, { key, form }));
-    };
-    input.click();
-  };
-
   return (
     <div className="stack">
       <Card
@@ -368,9 +376,11 @@ export default function SourcesPage() {
             <Btn kind="ghost" onClick={reload}>
               Обновить
             </Btn>
-            <Btn kind="primary" onClick={() => setWizard(true)}>
-              + Подключить источник
-            </Btn>
+            {admin && (
+              <Btn kind="primary" onClick={() => setWizard(true)}>
+                + Подключить источник
+              </Btn>
+            )}
           </>
         }
       >
@@ -386,7 +396,7 @@ export default function SourcesPage() {
                 <th className="num">Документы</th>
                 <th className="num">Фрагменты</th>
                 <th className="num">Ошибки</th>
-                <th>Классификация</th>
+                <th>Корзина</th>
                 <th>Синхронизация</th>
                 <th />
               </tr>
@@ -399,11 +409,18 @@ export default function SourcesPage() {
                     <div className="muted small mono">
                       {s.type}
                       {s.config?.repo ? ` · ${s.config.repo}` : s.config?.path ? ` · ${s.config.path}/` : ""}
-                      {s.has_secret ? " · 🔑" : ""}
+                      {s.has_secret ? " · 🔑 токен зашифрован" : ""}
+                      {s.owner ? ` · владелец ${s.owner}` : ""}
                     </div>
                   </td>
                   <td>
                     <StatusBadge value={s.status} />
+                    {s.status === "syncing" && (
+                      <div className="score" title="прогресс синхронизации">
+                        <span className="score-fill" style={{ width: `${Math.round((s.progress || 0) * 100)}%` }} />
+                        <span className="score-num">{Math.round((s.progress || 0) * 100)}%</span>
+                      </div>
+                    )}
                     {s.last_error && (
                       <div className="small text-critical" title={s.last_error}>
                         {s.last_error.slice(0, 60)}
@@ -413,31 +430,31 @@ export default function SourcesPage() {
                   <td className="num">{s.documents}</td>
                   <td className="num">{s.chunks}</td>
                   <td className="num">{s.errors || ""}</td>
-                  <td>
-                    <ClassBadge value={s.default_classification} />
-                  </td>
+                  <td className="num">{s.deleted || ""}</td>
                   <td className="small">
                     {fmtDate(s.last_sync_at)}
                     <div className="muted">{s.schedule || "вручную"}</div>
                   </td>
                   <td className="row gap-xs end">
                     {s.type === "files" && (
-                      <Btn small onClick={() => upload(s.id)}>
+                      <Btn small onClick={() => setUploadTo(s)}>
                         Загрузить
                       </Btn>
                     )}
-                    {(s.type !== "files" || s.config?.path) && (
+                    {admin && (s.type !== "files" || s.config?.path) && (
                       <Btn small onClick={() => act(() => call(`/api/v1/admin/sources/${s.id}/sync`, { key, method: "POST" }))} disabled={s.status === "syncing"}>
                         Синхронизировать
                       </Btn>
                     )}
-                    <Btn
-                      small
-                      kind="danger"
-                      onClick={() => confirm(`Удалить источник «${s.name}» и его индекс?`) && act(() => call(`/api/v1/admin/sources/${s.id}`, { key, method: "DELETE" }))}
-                    >
-                      Удалить
-                    </Btn>
+                    {admin && (
+                      <Btn
+                        small
+                        kind="danger"
+                        onClick={() => confirm(`Удалить источник «${s.name}» и его индекс?`) && act(() => call(`/api/v1/admin/sources/${s.id}`, { key, method: "DELETE" }))}
+                      >
+                        Удалить
+                      </Btn>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -446,6 +463,11 @@ export default function SourcesPage() {
         )}
       </Card>
       {wizard && <Wizard onClose={() => setWizard(false)} onDone={reload} />}
+      {uploadTo && (
+        <Modal title={`Загрузка в «${uploadTo.name}»`} onClose={() => setUploadTo(null)}>
+          <UploadBox sourceId={uploadTo.id} onDone={reload} />
+        </Modal>
+      )}
     </div>
   );
 }

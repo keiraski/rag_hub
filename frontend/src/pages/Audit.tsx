@@ -1,25 +1,32 @@
 import { Fragment, useState } from "react";
 import { call, fmtDate, useLoad } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, Card, Empty, ErrorBox, Json, Loading, StatusBadge } from "../ui";
+import { Badge, Btn, Card, Empty, ErrorBox, Json, Loading, StatusBadge, Waterfall } from "../ui";
 
 const TYPES: Record<string, string> = {
   api_request: "запрос API",
   retrieval: "retrieval",
   policy_decision: "решение политики",
-  masking: "маскирование",
+  policy_change: "изменение ACL",
   generation: "генерация",
   feedback: "обратная связь",
   sync: "синхронизация",
+  ingest: "индексация",
+  auth: "вход в консоль",
+  security: "действия ИБ",
+  admin: "администрирование",
+  retention: "очистка корзины",
 };
 
 function summary(e: any): string {
   const d = e.data || {};
   switch (e.event_type) {
     case "api_request":
-      return `${e.action} · ${d.query ? `«${d.query}»` : ""}${d.results != null ? ` · результатов ${d.results}` : ""}`;
+      return `${e.action} · ${d.query ? `«${d.query}»` : ""}${d.strategy ? ` · ${d.strategy}` : ""}${d.chunks_returned != null ? ` · фрагментов ${d.chunks_returned}` : ""}${d.policy_decision ? ` · ${d.policy_decision}` : ""}`;
     case "retrieval":
-      return `«${d.query}» · ${d.strategy} · кандидатов ${d.candidates} · найдено ${d.results?.length ?? 0} · скрыто ${d.hidden_by_policy}`;
+      return `«${d.query}» · ${d.strategy} · найдено ${d.results?.length ?? 0} · сущностей-затравок графа ${d.graph_seeds ?? 0}`;
+    case "ingest":
+      return `${e.action} · фрагментов ${d.chunks} · упоминаний ${d.mentions}${d.pages ? ` · страниц ${d.pages}` : ""} · ${d.embedding_model || "без векторов"}`;
     case "policy_decision":
       return `${e.action || ""} — ${e.reason || ""}`;
     case "masking":
@@ -125,6 +132,12 @@ export default function AuditPage() {
                         {e.roles?.length > 0 && <span>роли: {e.roles.join(", ")}</span>}
                         {e.tokens && <span>токенов: {e.tokens}</span>}
                       </div>
+                      {e.data?.spans_ms && (
+                        <div style={{ maxWidth: 560, margin: "8px 0" }}>
+                          <div className="muted small">Waterfall этапов запроса</div>
+                          <Waterfall spans={e.data.spans_ms} />
+                        </div>
+                      )}
                       <Json value={e.data} />
                     </td>
                   </tr>

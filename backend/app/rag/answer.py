@@ -11,8 +11,8 @@ from sqlalchemy.orm import Session
 from ..audit import log_event
 from ..llm.gigachat import GigaChatError
 from ..llm.provider import get_llm
-from ..masking.engine import MaskingEngine
-from ..retrieval.hybrid import SearchHit, SearchOutcome
+from ..masking.service import Dlp
+from ..retrieval.hybrid import SearchHit
 
 log = logging.getLogger("raghub.rag")
 
@@ -29,7 +29,7 @@ _CITE = re.compile(r"\[(\d{1,2})\]")
 def build_prompt(question: str, hits: list[SearchHit]) -> list[dict]:
     parts = []
     for i, h in enumerate(hits, 1):
-        head = f"{h.title}" + (f" — {h.heading}" if h.heading else "")
+        head = f"{h.title}" + (f" — {h.section_path}" if h.section_path else "") +             (f" (стр. {h.page_number})" if h.page_number else "")
         parts.append(f"[{i}] {head}\n{h.text}")
     user = "Фрагменты базы знаний:\n\n" + "\n\n---\n\n".join(parts) + f"\n\nВопрос: {question}"
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
@@ -43,19 +43,10 @@ def extractive_answer(hits: list[SearchHit]) -> str:
     return "\n\n".join(lines)
 
 
-def generate(db: Session, ctx, question_masked: str, outcome: SearchOutcome, masker: MaskingEngine) -> dict:
-    hits = outcome.hits
+def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp: Dlp) -> dict:
+    """hits уже прошли DLP на лету (маскирование по эффективным правилам каждого документа)."""
     if not hits:
         return {"answer": NO_ANSWER, "status": "no_answer", "citations": [], "model": None, "usage": {}}
-
-    # рубеж 2: фрагменты маскируются перед отправкой в LLM и клиенту
-    out_counts: dict[str, int] = {}
-    for h in hits:
-        res = masker.apply(h.text, "output")
-        h.text = res.text
-        for k, v in res.counts().items():
-            out_counts[k] = out_counts.get(k, 0) + v
-
     llm = get_llm()
     t0 = time.perf_counter()
     model, usage, status = None, {}, "answered"
@@ -69,11 +60,10 @@ def generate(db: Session, ctx, question_masked: str, outcome: SearchOutcome, mas
             log.warning("LLM error: %s", exc)
             answer, model, status = extractive_answer(hits), "extractive-fallback", "llm_error"
     latency = round((time.perf_counter() - t0) * 1000, 1)
-
-    res = masker.apply(answer, "output")
-    answer = res.text
-    for k, v in res.counts().items():
-        out_counts[k] = out_counts.get(k, 0) + v
+    ctx.spans["llm"] = latency
+    t = time.perf_counter()
+    answer = dlp.mask(answer, None, "answer")  # страховка: ответ LLM тоже проходит DLP
+    ctx.span("dlp", t)
 
     used = sorted({int(n) for n in _CITE.findall(answer) if 1 <= int(n) <= len(hits)})
     if answer.strip().startswith("Не знаю"):
@@ -84,14 +74,11 @@ def generate(db: Session, ctx, question_masked: str, outcome: SearchOutcome, mas
         used = list(range(1, min(3, len(hits)) + 1))
 
     citations = [
-        {"n": i, "document_id": hits[i - 1].document_id, "chunk_id": hits[i - 1].chunk_id,
-         "title": hits[i - 1].title, "heading": hits[i - 1].heading, "url": hits[i - 1].url,
-         "source": hits[i - 1].source_name, "score": hits[i - 1].score,
-         "quote": hits[i - 1].text[:400]}
-        for i in used
+        {"n": i, "document_id": h.document_id, "chunk_id": h.chunk_id, "title": h.title,
+         "heading": h.section_path or None, "section_path": h.section_path or None, "page_number": h.page_number,
+         "version": h.version, "url": h.url, "source": h.source_name, "score": h.score, "quote": h.text[:400]}
+        for i in used for h in [hits[i - 1]]
     ]
-    if out_counts:
-        log_event(db, "masking", ctx, action="answer", data={"stage": "output", "counts": out_counts})
     log_event(db, "generation", ctx, action="answer", status=status, latency_ms=latency,
               tokens=usage.get("total_tokens"),
               data={"model": model, "usage": usage, "citations": [c["document_id"] for c in citations],

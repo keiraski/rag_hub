@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { call, useLoad } from "../api";
 import { useSettings } from "../App";
-import { BarList, Card, DayColumns, ErrorBox, Kpi, Loading } from "../ui";
+import { BarList, Card, DayColumns, Empty, ErrorBox, Kpi, Loading, StageLatency } from "../ui";
+import { LiveFeed } from "./Security";
 
 const PERIODS = [
   { d: 1, label: "Сегодня" },
@@ -11,12 +12,12 @@ const PERIODS = [
 ];
 
 export default function DashboardPage() {
-  const { key } = useSettings();
+  const { key, can } = useSettings();
   const [days, setDays] = useState(7);
-  const { data: m, error, reload } = useLoad<any>(() => call(`/api/v1/admin/metrics/summary?days=${days}`, { key }), [key, days]);
+  const { data: m, error, reload } = useLoad<any>(() => call(`/api/v1/admin/monitoring/dashboard?days=${days}`, { key }), [key, days]);
 
   useEffect(() => {
-    const t = window.setInterval(reload, 10000);
+    const t = window.setInterval(reload, 15000);
     return () => window.clearInterval(t);
   }, [reload]);
 
@@ -25,6 +26,7 @@ export default function DashboardPage() {
   const s = m.security;
   const q = m.quality;
   const masked = s.masking_by_rule.reduce((a: number, [, n]: any) => a + n, 0);
+  const fallback = (m.strategies.find(([k]: any) => k === "bm25_graph_fallback") || [null, 0])[1];
 
   return (
     <div className="stack">
@@ -36,40 +38,52 @@ export default function DashboardPage() {
             </button>
           ))}
         </div>
-        <span className="muted small">обновляется каждые 10 с</span>
+        <span className="muted small">обновляется каждые 15 с</span>
       </div>
 
-      <h2 className="section">Объём</h2>
+      <h2 className="section">Объём и производительность</h2>
       <div className="kpis">
-        <Kpi label="Запросов к знаниям" value={m.volume.requests.toLocaleString("ru-RU")} />
-        <Kpi label="Агентов / пользователей" value={`${m.volume.unique_agents} / ${m.volume.unique_users}`} />
-        <Kpi label="Документов в индексе" value={m.volume.documents} sub={`${m.volume.chunks} фрагментов · ${m.volume.sources} источн.`} />
-        <Kpi label="Средняя задержка" value={`${Math.round(q.avg_latency_ms)} мс`} sub={`${q.tokens.toLocaleString("ru-RU")} токенов LLM`} />
+        <Kpi label="Запросов к знаниям" value={m.volume.requests.toLocaleString("ru-RU")} sub={`агентов ${m.volume.unique_agents} · пользователей ${m.volume.unique_users}`} />
+        <Kpi label="Документов в индексе" value={m.volume.documents} sub={`${m.volume.chunks} фрагментов · в корзине ${m.volume.deleted_documents}`} />
+        <Kpi label="Задержка p50 / p95" value={`${Math.round(m.latency.p50_ms)} / ${Math.round(m.latency.p95_ms)} мс`} sub="полный запрос, сервер" />
+        <Kpi label="Режим поиска" value={fallback ? `${fallback} в fallback` : "tri_hybrid"} sub={m.strategies.map(([k, n]: any) => `${k}: ${n}`).join(" · ") || "—"} tone={fallback ? "warning" : undefined} />
       </div>
 
-      <h2 className="section">Безопасность</h2>
-      <div className="kpis">
-        <Kpi label="Доля отказов политики" value={`${s.deny_rate_pct}%`} sub={`${s.denies} из ${s.decisions} решений`} tone={s.denies ? "warning" : undefined} />
-        <Kpi label="Скрыто политикой" value={s.hidden_by_policy} sub="релевантных фрагментов не показано" />
-        <Kpi label="Срабатываний маскирования" value={masked} sub={`индексация ${s.masking_by_stage.index || 0} · выдача ${s.masking_by_stage.output || 0}`} />
+      <div className="grid2">
+        <Card title="Задержки по этапам" actions={<span className="muted small">заливка — p50, черта — p95, мс</span>}>
+          <StageLatency stages={m.latency.stages} />
+        </Card>
+        <Card title="Динамика по дням">
+          <div className="grid3">
+            <DayColumns title="Запросы" data={m.timeline} field="requests" />
+            <DayColumns title="Отказы" data={m.timeline} field="denies" />
+            <DayColumns title="Маскирования" data={m.timeline} field="masking" />
+          </div>
+        </Card>
       </div>
 
-      <h2 className="section">Качество</h2>
-      <div className="kpis">
-        <Kpi label="Ответов" value={q.answers} />
-        <Kpi label="С цитатами" value={`${q.with_citations_pct}%`} />
-        <Kpi label="«Не знаю»" value={`${q.no_answer_pct}%`} />
-        <Kpi label="Обратная связь" value={`👍 ${q.feedback.useful} · 👎 ${q.feedback.not_useful}`} />
+      <h2 className="section">Востребованность знаний</h2>
+      <div className="grid3">
+        <Card title="Топ документов">
+          <BarList items={m.popularity.top_documents} />
+        </Card>
+        <Card title={`Мёртвые знания · ${m.popularity.dead_knowledge_total}`} actions={<span className="muted small">0 обращений за период</span>}>
+          {m.popularity.dead_knowledge.length === 0 ? (
+            <Empty>Все документы востребованы</Empty>
+          ) : (
+            <ul className="plain-list small">
+              {m.popularity.dead_knowledge.slice(0, 14).map((d: any) => (
+                <li key={d.document_id}>
+                  {d.title} <span className="muted">· {d.source}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+        <Card title="Пробелы знаний" actions={<span className="muted small">0 фрагментов или низкий score</span>}>
+          <BarList items={m.popularity.knowledge_gaps} empty="Пробелов не найдено" />
+        </Card>
       </div>
-
-      <Card title="Динамика по дням">
-        <div className="grid3">
-          <DayColumns title="Запросы" data={m.timeline} field="requests" />
-          <DayColumns title="Отказы политики" data={m.timeline} field="denies" />
-          <DayColumns title="Срабатывания маскирования" data={m.timeline} field="masking" />
-        </div>
-      </Card>
-
       <div className="grid3">
         <Card title="Запросы по агентам">
           <BarList items={m.by_agent} />
@@ -77,24 +91,27 @@ export default function DashboardPage() {
         <Card title="Запросы по пользователям">
           <BarList items={m.by_user} />
         </Card>
-        <Card title="Найденные фрагменты по источникам">
+        <Card title="Выдача по источникам">
           <BarList items={m.by_source} />
         </Card>
       </div>
-      <div className="grid3">
-        <Card title="Маскирование по правилам">
+
+      <h2 className="section">Безопасность и качество</h2>
+      <div className="kpis">
+        <Kpi label="Доля отказов политики" value={`${s.deny_rate_pct}%`} sub={`${s.denies} из ${s.decisions} решений`} tone={s.denies ? "warning" : undefined} />
+        <Kpi label="Срабатываний DLP" value={masked} sub="на лету при выдаче и при скане индексации" />
+        <Kpi label="Инциденты" value={`🟠 ${s.alerts.orange} · 🔴 ${s.alerts.red}`} sub="подробно — Центр ИБ" tone={s.alerts.red ? "critical" : undefined} />
+        <Kpi label="Обратная связь" value={`👍 ${q.feedback.useful} · 👎 ${q.feedback.not_useful}`} sub={`ответов ${q.answers}, с цитатами ${q.with_citations_pct}%`} />
+      </div>
+      <div className="grid2">
+        <Card title="DLP по правилам">
           <BarList items={s.masking_by_rule} empty="Срабатываний нет" />
         </Card>
         <Card title="Причины отказов">
           <BarList items={s.deny_reasons} empty="Отказов нет" />
         </Card>
-        <Card title="Топ документов">
-          <BarList items={m.popularity.top_documents} />
-        </Card>
       </div>
-      <Card title="Вопросы без ответа — кандидаты на новые документы">
-        <BarList items={m.popularity.unanswered_questions} empty="Все вопросы получили ответ" />
-      </Card>
+      {can("view_audit") && <LiveFeed />}
     </div>
   );
 }

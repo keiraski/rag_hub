@@ -15,6 +15,8 @@ if [[ ! -f .env ]]; then
   cp .env.example .env
   secret=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
   sed -i "s/^HUB_SECRET=.*/HUB_SECRET=${secret}/" .env
+  master=$(openssl rand -base64 32 2>/dev/null || head -c 32 /dev/urandom | base64)
+  sed -i "s|^MASTER_ENCRYPTION_KEY=.*|MASTER_ENCRYPTION_KEY=${master}|" .env
 fi
 
 if ! grep -qE '^GIGACHAT_AUTH_KEY=.+' .env; then
@@ -22,8 +24,8 @@ if ! grep -qE '^GIGACHAT_AUTH_KEY=.+' .env; then
   if [[ -n "${key:-}" ]]; then
     sed -i "s|^GIGACHAT_AUTH_KEY=.*|GIGACHAT_AUTH_KEY=${key}|" .env
   else
-    say "GigaChat не настроен: LLM_PROVIDER=none, EMBEDDINGS_PROVIDER=hash (офлайн-режим)"
-    sed -i "s/^LLM_PROVIDER=.*/LLM_PROVIDER=none/; s/^EMBEDDINGS_PROVIDER=.*/EMBEDDINGS_PROVIDER=hash/" .env
+    say "GigaChat не настроен: LLM_PROVIDER=none, EMBEDDINGS_PROVIDER=local (multilingual-e5-small на CPU)"
+    sed -i "s/^LLM_PROVIDER=.*/LLM_PROVIDER=none/; s/^EMBEDDINGS_PROVIDER=.*/EMBEDDINGS_PROVIDER=local/" .env
   fi
 fi
 

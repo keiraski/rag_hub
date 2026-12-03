@@ -1,6 +1,5 @@
 ---
 title: Онбординг нового сотрудника
-classification: public
 labels: onboarding, доступы
 ---
 # Онбординг нового сотрудника

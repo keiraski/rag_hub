@@ -47,15 +47,102 @@ def _md_table(rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
-def pdf_to_text(data: bytes) -> str:
-    from pypdf import PdfReader
+PAGE_MARK = re.compile(r"^\[\[page:(\d+)\]\]$", re.MULTILINE)
 
-    reader = PdfReader(io.BytesIO(data))
-    pages = []
-    for i, page in enumerate(reader.pages, 1):
-        text = (page.extract_text() or "").strip()
-        if text:
-            pages.append(f"## Страница {i}\n\n{text}")
+
+def page_marker(n: int) -> str:
+    return f"[[page:{n}]]"
+
+
+def strip_page_marks(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", PAGE_MARK.sub("", text or "")).strip()
+
+
+def _pdf_body_size(doc) -> float:
+    sizes: list[float] = []
+    for page in doc:
+        for block in page.get_text("dict").get("blocks", []):
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    sizes += [round(span.get("size", 0), 1)] * max(1, len(span.get("text", "").strip()))
+    sizes.sort()
+    return sizes[len(sizes) // 2] if sizes else 10.0
+
+
+def _pdf_page_markdown(page, body: float) -> str:
+    """Текст страницы (PyMuPDF) с восстановлением заголовков по размеру/жирности шрифта."""
+    out: list[str] = []
+    for block in page.get_text("dict").get("blocks", []):
+        para: list[str] = []
+        for line in block.get("lines", []):
+            spans = [sp for sp in line.get("spans", []) if sp.get("text", "").strip()]
+            if not spans:
+                continue
+            text = " ".join(sp["text"].strip() for sp in spans).strip()
+            size = max(sp.get("size", 0) for sp in spans)
+            bold = all(sp.get("flags", 0) & 16 for sp in spans)
+            level = 0
+            if len(text) <= 120 and size >= body * 1.6:
+                level = 1
+            elif len(text) <= 120 and size >= body * 1.25:
+                level = 2
+            elif bold and len(text) <= 80 and not text.endswith((".", ",", ";")):
+                level = 3
+            if level:
+                if para:
+                    out.append(" ".join(para))
+                    para = []
+                out.append("#" * level + " " + text)
+            else:
+                para.append(text)
+        if para:
+            out.append(" ".join(para))
+    return "\n\n".join(out)
+
+
+def _pdfplumber_page(pdf, index: int) -> str:
+    """Страница с таблицами: текст вне таблиц + таблицы в Markdown (pdfplumber)."""
+    page = pdf.pages[index]
+    tables = page.find_tables()
+    boxes = [t.bbox for t in tables]
+
+    def outside(obj) -> bool:
+        x0, top = obj.get("x0", 0), obj.get("top", 0)
+        return not any(b[0] - 1 <= x0 <= b[2] + 1 and b[1] - 1 <= top <= b[3] + 1 for b in boxes)
+
+    text = (page.filter(outside).extract_text() or "").strip()
+    md = [_md_table([[c or "" for c in row] for row in t.extract()]) for t in tables]
+    return "\n\n".join(x for x in [text, *md] if x)
+
+
+def pdf_to_text(data: bytes) -> str:
+    """PyMuPDF постранично (номера страниц сохраняются маркерами [[page:N]]); страницы с таблицами —
+    через pdfplumber, чтобы таблицы превратились в Markdown."""
+    import pymupdf
+
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    body = _pdf_body_size(doc)
+    plumber = None
+    pages: list[str] = []
+    try:
+        for i, page in enumerate(doc):
+            try:
+                has_tables = bool(page.find_tables().tables)
+            except Exception:  # детектор таблиц не должен ронять разбор
+                has_tables = False
+            if has_tables:
+                if plumber is None:
+                    import pdfplumber
+
+                    plumber = pdfplumber.open(io.BytesIO(data))
+                content = _pdfplumber_page(plumber, i)
+            else:
+                content = _pdf_page_markdown(page, body)
+            pages.append(page_marker(i + 1) + "\n\n" + content.strip())
+    finally:
+        if plumber is not None:
+            plumber.close()
+        doc.close()
     return "\n\n".join(pages)
 
 

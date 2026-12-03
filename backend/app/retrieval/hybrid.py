@@ -1,21 +1,29 @@
-"""Гибридный поиск: ACL-фильтр → BM25 + вектор → RRF → rerank (покрытие терминов) → дедуп.
+"""Tri-Hybrid поиск: RBAC pre-filtering (список разрешённых документов) → BM25 + вектор + граф сущностей →
+взвешенный RRF → лёгкий rerank (покрытие терминов, совпадение заголовка, свежесть) → дедуп.
 
-Права проверяются ДО ранжирования: закрытые фрагменты не участвуют в поиске и не попадают в LLM.
+PostgreSQL: полнотекстовый индекс (tsvector, словарь russian, GIN) и pgvector HNSW (cosine).
+SQLite (разработка/тесты): Okapi BM25 и косинус в Python. Права проверяются ДО ранжирования во всех каналах.
+Векторный канал недоступен (нет сети/ключа/модели) → режим bm25_graph_fallback без ошибки.
 """
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, false, not_, or_, select
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..llm.embeddings import get_embedder
+from ..llm.embeddings import EmbeddingUnavailable, embedder_for_model
 from ..models import Chunk, Document, Source
+from . import graph
 from .bm25 import BM25
-from .text import tokenize
+from .text import STOP, tokenize, words
+
+CHANNELS = ("bm25", "vector", "graph")
 
 
 @dataclass
@@ -26,14 +34,22 @@ class SearchHit:
     source_name: str
     title: str
     url: str | None
-    heading: str | None
-    text: str
+    section_path: str
+    page_number: int | None
+    version: int
+    text: str  # исходный текст — маскируется вызывающим кодом (DLP на лету) перед выдачей
     score: float
     bm25_score: float
     vector_similarity: float | None
-    bm25_rank: int | None
-    vector_rank: int | None
-    classification: str
+    graph_depth: int | None
+    ranks: dict = field(default_factory=dict)
+    channels: list[str] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+    content_hash: str = ""
+
+    @property
+    def heading(self) -> str:
+        return self.section_path
 
 
 @dataclass
@@ -41,30 +57,35 @@ class SearchOutcome:
     hits: list[SearchHit]
     strategy: str
     candidates: int
-    hidden_by_policy: int  # фрагменты, релевантные запросу, но скрытые политикой (без содержимого)
-    timings_ms: dict = field(default_factory=dict)
+    spans_ms: dict = field(default_factory=dict)
+    fallback_reason: str | None = None
+    denied_documents: list[dict] = field(default_factory=list)  # Denied Demand — только в журнал, не наружу
+    seeds: int = 0
 
     def summary(self) -> dict:
         return {
-            "strategy": self.strategy,
-            "candidates": self.candidates,
-            "hidden_by_policy": self.hidden_by_policy,
-            "timings_ms": self.timings_ms,
+            "strategy": self.strategy, "candidates": self.candidates, "spans_ms": self.spans_ms,
+            "fallback_reason": self.fallback_reason, "graph_seeds": self.seeds,
+            "denied_documents": len(self.denied_documents),
             "results": [{"chunk_id": h.chunk_id, "document_id": h.document_id, "source_id": h.source_id,
-                         "score": round(h.score, 4), "bm25": round(h.bm25_score, 3),
-                         "vector": None if h.vector_similarity is None else round(h.vector_similarity, 3),
-                         "bm25_rank": h.bm25_rank, "vector_rank": h.vector_rank} for h in self.hits],
+                         "score": round(h.score, 4), "ranks": h.ranks, "channels": h.channels} for h in self.hits],
         }
 
 
-def acl_condition(allowed: dict[str, int]):
-    if not allowed:
-        return false()
-    return or_(*[and_(Chunk.source_id == sid, Chunk.class_level <= lvl) for sid, lvl in allowed.items()])
+def _weights() -> dict[str, float]:
+    out = {"bm25": 1.0, "vector": 1.0, "graph": 0.6}
+    for part in get_settings().rrf_weights.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            try:
+                out[k.strip()] = float(v)
+            except ValueError:
+                pass
+    return out
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
-    if len(a) != len(b):
+    if not a or not b or len(a) != len(b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b, strict=True))
     na = math.sqrt(sum(x * x for x in a)) or 1.0
@@ -72,118 +93,239 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def _vector_ranking(db: Session, cond, qvec: list[float], model: str, limit: int) -> list[tuple[str, float]]:
-    settings = get_settings()
-    if settings.is_postgres:
-        dist = Chunk.embedding.cosine_distance(qvec)
-        rows = db.execute(
-            select(Chunk.id, dist.label("d")).where(cond, Chunk.embedding_model == model).order_by(dist).limit(limit)
-        ).all()
-        return [(cid, 1 - float(d)) for cid, d in rows]
-    rows = db.execute(select(Chunk.id, Chunk.embedding).where(cond, Chunk.embedding_model == model)).all()
-    scored = [(cid, _cosine(qvec, emb)) for cid, emb in rows if emb]
-    scored.sort(key=lambda x: -x[1])
-    return scored[:limit]
+def _ts_query(query: str) -> str | None:
+    terms = []
+    for w in words(query):
+        lw = w.lower()
+        if lw in STOP or len(lw) < 2:
+            continue
+        clean = re.sub(r"[^\w]", "", lw)
+        if clean and clean not in terms:
+            terms.append(clean)
+    return " | ".join(terms[:24]) or None
 
 
-def hybrid_search(db: Session, query: str, allowed: dict[str, int], top_k: int = 6,
-                  strategy: str = "hybrid", source_ids: list[str] | None = None) -> SearchOutcome:
+# ---------------- каналы ----------------
+
+def _bm25_pg(db: Session, query: str, docs: list[str], limit: int, negate: bool = False) -> list[tuple[str, float]]:
+    tsq = _ts_query(query)
+    if not tsq:
+        return []
+    op = "NOT IN" if negate else "IN"
+    stmt = text(f"""
+        SELECT c.id, ts_rank_cd(c.search_tsv, q, 32) AS r
+        FROM chunks c, to_tsquery('russian', :tsq) q
+        WHERE c.document_id {op} :docs AND c.search_tsv @@ q
+        ORDER BY r DESC LIMIT :lim
+    """).bindparams(bindparam("docs", expanding=True))
+    return [(cid, float(r)) for cid, r in db.execute(stmt, {"tsq": tsq, "docs": docs or ["-"], "lim": limit}).all()]
+
+
+def _bm25_py(rows: list[tuple[str, str, str]], query: str, limit: int) -> list[tuple[str, float]]:
+    if not rows:
+        return []
+    scores = BM25([f"{sp} {st}" for _, sp, st in rows]).scores(query)
+    ranked = sorted(((r[0], sc) for r, sc in zip(rows, scores, strict=True) if sc > 0), key=lambda x: -x[1])
+    return ranked[:limit]
+
+
+def _vector(db: Session, query: str, docs: list[str], limit: int) -> tuple[list[tuple[str, float]], str | None, float]:
+    """Возвращает (ранжирование, причина недоступности, время эмбеддинга запроса)."""
+    s = get_settings()
+    models = [m for m in db.scalars(select(Chunk.embedding_model).where(
+        Chunk.document_id.in_(docs), Chunk.embedding_model.is_not(None)).distinct())]
+    if not models:
+        return [], "в индексе нет векторов (эмбеддинги были недоступны при индексации)", 0.0
+    ranked: list[tuple[str, float]] = []
+    errors: list[str] = []
+    embed_ms = 0.0
+    for model in models:
+        emb = embedder_for_model(model)
+        if emb is None:
+            errors.append(f"модель {model} недоступна")
+            continue
+        t = time.perf_counter()
+        try:
+            qvec = emb.embed([query], "query")[0]
+        except EmbeddingUnavailable as exc:
+            errors.append(str(exc))
+            continue
+        embed_ms += (time.perf_counter() - t) * 1000
+        if s.is_postgres:
+            dim = len(qvec)
+            safe_model = model.replace("'", "")
+            try:
+                db.execute(text("SET LOCAL hnsw.ef_search = 100"))
+                db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+            except Exception:  # старый pgvector — без итеративного скана
+                db.rollback()
+            stmt = text(f"""
+                SELECT id, 1 - ((embedding::vector({dim})) <=> CAST(:q AS vector({dim}))) AS sim
+                FROM chunks
+                WHERE embedding_model = '{safe_model}' AND document_id IN :docs
+                ORDER BY (embedding::vector({dim})) <=> CAST(:q AS vector({dim}))
+                LIMIT :lim
+            """).bindparams(bindparam("docs", expanding=True))
+            ranked += [(cid, float(sim)) for cid, sim in db.execute(
+                stmt, {"q": "[" + ",".join(f"{x:.7f}" for x in qvec) + "]", "docs": docs, "lim": limit}).all()]
+        else:
+            rows = db.execute(select(Chunk.id, Chunk.embedding).where(
+                Chunk.document_id.in_(docs), Chunk.embedding_model == model)).all()
+            ranked += [(cid, _cosine(qvec, e)) for cid, e in rows if e]
+    ranked.sort(key=lambda x: -x[1])
+    return ranked[:limit], ("; ".join(errors) if errors and not ranked else None), embed_ms
+
+
+# ---------------- поиск ----------------
+
+def tri_hybrid_search(db: Session, query: str, allowed_docs: list[str], top_k: int = 6, mode: str = "hybrid",
+                      use_graph: bool = True, collect_denied: bool = True) -> SearchOutcome:
     s = get_settings()
     t0 = time.perf_counter()
-    if source_ids:
-        allowed = {k: v for k, v in allowed.items() if k in set(source_ids)}
-    cond = acl_condition(allowed)
-    rows = db.execute(select(Chunk.id, Chunk.heading, Chunk.text, Chunk.content_hash).where(cond)).all()
-    timings = {"load": round((time.perf_counter() - t0) * 1000, 1)}
+    spans: dict[str, float] = {}
+    lim = s.retrieval_candidates
+    candidates = db.scalar(select(Chunk.id).where(Chunk.document_id.in_(allowed_docs)).limit(1)) if allowed_docs else None
+    py_rows: list[tuple[str, str, str]] = []
+    if not s.is_postgres and allowed_docs:
+        py_rows = [tuple(r) for r in db.execute(select(Chunk.id, Chunk.section_path, Chunk.search_text)
+                                                .where(Chunk.document_id.in_(allowed_docs))).all()]
 
-    bm25_scores: dict[str, float] = {}
-    bm25_rank: dict[str, int] = {}
-    if strategy in ("hybrid", "bm25") and rows:
+    ranks: dict[str, dict[str, int]] = {c: {} for c in CHANNELS}
+    bm25: dict[str, float] = {}
+    if mode in ("hybrid", "bm25") and candidates:
         t = time.perf_counter()
-        scores = BM25([f"{h or ''}\n{txt}" for _, h, txt, _ in rows]).scores(query)
-        ranked = sorted(((r[0], sc) for r, sc in zip(rows, scores, strict=True) if sc > 0), key=lambda x: -x[1])
-        ranked = ranked[: s.retrieval_candidates]
-        bm25_scores = dict(ranked)
-        bm25_rank = {cid: i + 1 for i, (cid, _) in enumerate(ranked)}
-        timings["bm25"] = round((time.perf_counter() - t) * 1000, 1)
+        ranked = _bm25_pg(db, query, allowed_docs, lim) if s.is_postgres else _bm25_py(py_rows, query, lim)
+        bm25 = dict(ranked)
+        ranks["bm25"] = {cid: i + 1 for i, (cid, _) in enumerate(ranked)}
+        spans["bm25"] = round((time.perf_counter() - t) * 1000, 1)
 
-    vec_sim: dict[str, float] = {}
-    vec_rank: dict[str, int] = {}
-    if strategy in ("hybrid", "vector") and rows:
+    vec: dict[str, float] = {}
+    fallback_reason = None
+    if mode in ("hybrid", "vector") and candidates:
         t = time.perf_counter()
-        embedder = get_embedder()
-        qvec = embedder.embed([query])[0]
-        ranked_v = _vector_ranking(db, cond, qvec, embedder.model_name, s.retrieval_candidates)
-        vec_sim = dict(ranked_v)
-        vec_rank = {cid: i + 1 for i, (cid, _) in enumerate(ranked_v)}
-        timings["vector"] = round((time.perf_counter() - t) * 1000, 1)
+        ranked_v, fallback_reason, embed_ms = _vector(db, query, allowed_docs, lim)
+        ranked_v = [(c, sc) for c, sc in ranked_v if sc >= s.min_vector_similarity * 0.5]
+        vec = dict(ranked_v)
+        ranks["vector"] = {cid: i + 1 for i, (cid, _) in enumerate(ranked_v)}
+        spans["embed"] = round(embed_ms, 1)
+        spans["vector"] = round((time.perf_counter() - t) * 1000 - embed_ms, 1)
 
-    # RRF-слияние + фильтр релевантности
-    k = s.rrf_k
-    fused: dict[str, float] = {}
-    for cid in set(bm25_rank) | set(vec_rank):
-        relevant = bm25_scores.get(cid, 0) > 0 or vec_sim.get(cid, 0) >= s.min_vector_similarity
+    depth: dict[str, int] = {}
+    seeds_n = 0
+    if use_graph and mode == "hybrid" and candidates:
+        t = time.perf_counter()
+        primary = sorted(set(list(ranks["bm25"])[:3]) | set(list(ranks["vector"])[:3]))
+        seeds = graph.seed_entities(db, query, primary)
+        seeds_n = len(seeds)
+        reached = graph.walk(db, seeds, allowed_docs, s.graph_max_hops)
+        g = graph.graph_chunks(db, reached, allowed_docs, lim)
+        ranks["graph"] = {cid: i + 1 for i, (cid, _, _) in enumerate(g)}
+        depth = {cid: d for cid, _, d in g}
+        spans["graph"] = round((time.perf_counter() - t) * 1000, 1)
+
+    # ---- взвешенный RRF + rerank ----
+    t = time.perf_counter()
+    w, k = _weights(), s.rrf_k
+    pool = set(ranks["bm25"]) | set(ranks["vector"]) | set(ranks["graph"])
+    meta = {}
+    if pool:
+        meta = {c.id: (c, d, src) for c, d, src in db.execute(
+            select(Chunk, Document, Source).join(Document, Document.id == Chunk.document_id)
+            .join(Source, Source.id == Chunk.source_id).where(Chunk.id.in_(list(pool)))).all()}
+    q_terms = set(tokenize(query))
+    # нормировка на все запрошенные каналы: если канал ничего не нашёл, итоговая оценка честно ниже
+    attempted = [c for c, on in (("bm25", mode in ("hybrid", "bm25")),
+                                 ("vector", mode in ("hybrid", "vector") and fallback_reason is None),
+                                 ("graph", use_graph and mode == "hybrid")) if on] or ["bm25"]
+    max_rrf = sum(w[c] for c in attempted) / (k + 1)
+    fresh_since = datetime.now(UTC) - timedelta(days=30)
+    scored: list[tuple[str, float, float]] = []
+    for cid in pool:
+        if cid not in meta:
+            continue
+        c, d, _ = meta[cid]
+        chunk_terms = set(tokenize(f"{c.section_path} {c.search_text}"))
+        coverage = len(q_terms & chunk_terms) / len(q_terms) if q_terms else 0.0
+        relevant = bm25.get(cid, 0) > 0 or vec.get(cid, 0) >= s.min_vector_similarity or \
+            (cid in depth and coverage > 0)
         if not relevant:
             continue
-        fused[cid] = sum(1 / (k + r[cid]) for r in (bm25_rank, vec_rank) if cid in r)
-    max_rrf = (2 if strategy == "hybrid" else 1) / (k + 1)
-
-    # rerank: доля терминов запроса, встречающихся во фрагменте
-    by_id = {r[0]: r for r in rows}
-    q_terms = set(tokenize(query))
-    final: list[tuple[str, float]] = []
-    for cid, rrf in fused.items():
-        _, heading, text, _ = by_id[cid]
-        coverage = len(q_terms & set(tokenize(f"{heading or ''} {text}"))) / len(q_terms) if q_terms else 0
-        final.append((cid, 0.7 * (rrf / max_rrf) + 0.3 * coverage))
-    final.sort(key=lambda x: -x[1])
-
-    # дедупликация одинаковых фрагментов (одинаковый content_hash в разных документах)
-    seen_hash: set[str] = set()
-    picked: list[tuple[str, float]] = []
-    for cid, score in final:
-        h = by_id[cid][3]
-        if h in seen_hash:
-            continue
-        seen_hash.add(h)
-        picked.append((cid, score))
-        if len(picked) >= top_k:
-            break
+        rrf = sum(w[ch] / (k + ranks[ch][cid]) for ch in CHANNELS if cid in ranks[ch])
+        head_terms = set(tokenize(f"{d.title} {c.section_path}"))
+        title_boost = 0.05 if q_terms & head_terms else 0.0
+        indexed = d.indexed_at.replace(tzinfo=UTC) if d.indexed_at and d.indexed_at.tzinfo is None else d.indexed_at
+        fresh_boost = 0.02 if indexed and indexed >= fresh_since else 0.0
+        scored.append((cid, 0.7 * rrf / max_rrf + 0.3 * coverage + title_boost + fresh_boost, coverage))
+    scored.sort(key=lambda x: -x[1])
 
     hits: list[SearchHit] = []
-    if picked:
-        ids = [cid for cid, _ in picked]
-        meta = {
-            c.id: (c, d, src)
-            for c, d, src in db.execute(
-                select(Chunk, Document, Source)
-                .join(Document, Document.id == Chunk.document_id)
-                .join(Source, Source.id == Chunk.source_id)
-                .where(Chunk.id.in_(ids))
-            ).all()
-        }
-        for cid, score in picked:
-            c, d, src = meta[cid]
-            hits.append(SearchHit(
-                chunk_id=cid, document_id=d.id, source_id=src.id, source_name=src.name, title=d.title,
-                url=d.url, heading=c.heading, text=c.text, score=round(score, 4),
-                bm25_score=round(bm25_scores.get(cid, 0.0), 4),
-                vector_similarity=None if cid not in vec_sim else round(vec_sim[cid], 4),
-                bm25_rank=bm25_rank.get(cid), vector_rank=vec_rank.get(cid), classification=d.classification,
-            ))
+    seen_hash: set[str] = set()
+    for cid, score, _ in scored:
+        c, d, src = meta[cid]
+        if c.content_hash in seen_hash:
+            continue
+        seen_hash.add(c.content_hash)
+        hits.append(SearchHit(
+            chunk_id=cid, document_id=d.id, source_id=src.id, source_name=src.name, title=d.title, url=d.url,
+            section_path=c.section_path or "", page_number=c.page_number, version=d.current_version, text=c.text,
+            score=round(score, 4), bm25_score=round(bm25.get(cid, 0.0), 4),
+            vector_similarity=None if cid not in vec else round(vec[cid], 4), graph_depth=depth.get(cid),
+            ranks={ch: ranks[ch][cid] for ch in CHANNELS if cid in ranks[ch]},
+            channels=[ch for ch in CHANNELS if cid in ranks[ch]], flags=list(d.sensitivity_flags or []),
+            content_hash=c.content_hash))
+        if len(hits) >= top_k:
+            break
+    spans["rerank"] = round((time.perf_counter() - t) * 1000, 1)
 
-    # сколько релевантных фрагментов скрыто политикой — только счётчик, без содержимого
-    t = time.perf_counter()
-    hidden_rows = db.execute(select(Chunk.heading, Chunk.text).where(not_(cond))).all() if allowed else \
-        db.execute(select(Chunk.heading, Chunk.text)).all()
-    hidden = 0
-    if hidden_rows:
-        hidden = sum(1 for sc in BM25([f"{h or ''}\n{txt}" for h, txt in hidden_rows]).scores(query) if sc > 1.0)
-    timings["policy_shadow"] = round((time.perf_counter() - t) * 1000, 1)
-    timings["total"] = round((time.perf_counter() - t0) * 1000, 1)
-    return SearchOutcome(hits=hits, strategy=strategy, candidates=len(rows), hidden_by_policy=hidden,
-                         timings_ms=timings)
+    if mode == "hybrid":
+        strategy = ("tri_hybrid" if use_graph else "hybrid") if fallback_reason is None else "bm25_graph_fallback"
+    else:
+        strategy = mode
+
+    denied: list[dict] = []
+    if collect_denied:
+        t = time.perf_counter()
+        denied = denied_demand(db, query, allowed_docs)
+        spans["shadow"] = round((time.perf_counter() - t) * 1000, 1)
+    spans["search_total"] = round((time.perf_counter() - t0) * 1000, 1)
+    return SearchOutcome(hits=hits, strategy=strategy, candidates=len(py_rows) if py_rows else len(pool),
+                         spans_ms=spans, fallback_reason=fallback_reason, denied_documents=denied, seeds=seeds_n)
+
+
+def denied_demand(db: Session, query: str, allowed_docs: list[str], limit: int = 5) -> list[dict]:
+    """Какие закрытые для пользователя документы релевантны запросу (без содержимого) — метрика только для ИБ."""
+    s = get_settings()
+    active = select(Document.id).where(Document.deleted_at.is_(None), Document.status == "indexed")
+    if s.is_postgres:
+        ranked = _bm25_pg(db, query, allowed_docs, 30, negate=True)
+        chunk_doc = dict(db.execute(select(Chunk.id, Chunk.document_id).where(
+            Chunk.id.in_([c for c, _ in ranked]))).all()) if ranked else {}
+        pairs = [(chunk_doc.get(c), sc) for c, sc in ranked]
+        pairs = [(d, sc * 10) for d, sc in pairs if d]
+    else:
+        stmt = select(Chunk.id, Chunk.document_id, Chunk.section_path, Chunk.search_text).where(
+            Chunk.document_id.in_(active))
+        if allowed_docs:
+            stmt = stmt.where(Chunk.document_id.not_in(allowed_docs))
+        rows = db.execute(stmt).all()
+        if not rows:
+            return []
+        scores = BM25([f"{sp} {st}" for _, _, sp, st in rows]).scores(query)
+        pairs = [(r[1], sc) for r, sc in zip(rows, scores, strict=True) if sc > 1.0]
+    best: dict[str, float] = {}
+    for d, sc in pairs:
+        best[d] = max(best.get(d, 0.0), sc)
+    top = sorted(best.items(), key=lambda x: -x[1])[:limit]
+    if not top:
+        return []
+    docs = {d.id: d for d in db.scalars(select(Document).where(Document.id.in_([d for d, _ in top]),
+                                                               Document.deleted_at.is_(None)))}
+    return [{"document_id": d, "title": docs[d].title, "source_id": docs[d].source_id, "score": round(sc, 3)}
+            for d, sc in top if d in docs]
 
 
 def hit_to_dict(h: SearchHit) -> dict:
-    return asdict(h)
+    out = asdict(h)
+    out.pop("content_hash", None)
+    out["heading"] = h.section_path
+    return out

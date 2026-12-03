@@ -1,6 +1,6 @@
 ---
 title: Процедура обработки инцидентов поддержки
-classification: internal
+flags: PII_EMAIL, PII_PHONE
 labels: support, инциденты, sla
 ---
 # Процедура обработки инцидентов поддержки
