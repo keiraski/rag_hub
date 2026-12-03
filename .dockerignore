@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+bin/
+web/node_modules/
+ingestion/.venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+ai_metainfo/
+tests/
+*.md
+!README.md

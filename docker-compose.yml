@@ -1,0 +1,73 @@
+services:
+  postgres:
+    image: paradedb/paradedb:latest-pg17
+    container_name: raghub-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-raghub}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raghub_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-raghub}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-raghub} -d ${POSTGRES_DB:-raghub}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  ingestion-worker:
+    build:
+      context: .
+      dockerfile: ingestion/Dockerfile
+    container_name: raghub-ingestion-worker
+    restart: unless-stopped
+    env_file:
+      - path: .env.local
+        required: false
+    environment:
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
+      GIGACHAT_CA_BUNDLE: /app/certs/russian_trusted_root_ca.pem
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  rag-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: raghub-core
+    restart: unless-stopped
+    env_file:
+      - path: .env.local
+        required: false
+    environment:
+      APP_PORT: 8080
+      DATABASE_URL: ${DATABASE_URL:-postgres://raghub:raghub_secret@postgres:5432/raghub?sslmode=disable}
+      INGESTION_WORKER_URL: http://ingestion-worker:8081
+      GIGACHAT_CA_BUNDLE: /app/certs/russian_trusted_root_ca.pem
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/rag-hub", "-healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  pgdata:
