@@ -1,0 +1,7 @@
+# Репозиторий редактируется на Windows, запускается на Linux: храним LF везде
+* text=auto eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+*.docx binary
+*.pdf binary
+*.png binary

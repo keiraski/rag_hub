@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Первичная настройка RAG Hub на Linux: проверка Docker, .env, сертификат GigaChat, запуск.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31mОшибка:\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v docker >/dev/null || die "Docker не установлен. Ubuntu/Debian: https://docs.docker.com/engine/install/ubuntu/"
+docker compose version >/dev/null 2>&1 || die "Нужен плагин docker compose v2 (пакет docker-compose-plugin)."
+docker info >/dev/null 2>&1 || die "Нет доступа к Docker daemon. Добавьте пользователя в группу: sudo usermod -aG docker \$USER и перелогиньтесь."
+
+if [[ ! -f .env ]]; then
+  say "Создаю .env из .env.example"
+  cp .env.example .env
+  secret=$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  sed -i "s/^HUB_SECRET=.*/HUB_SECRET=${secret}/" .env
+fi
+
+if ! grep -qE '^GIGACHAT_AUTH_KEY=.+' .env; then
+  read -r -p "Ключ авторизации GigaChat (Enter — пропустить, работать офлайн): " key || true
+  if [[ -n "${key:-}" ]]; then
+    sed -i "s|^GIGACHAT_AUTH_KEY=.*|GIGACHAT_AUTH_KEY=${key}|" .env
+  else
+    say "GigaChat не настроен: LLM_PROVIDER=none, EMBEDDINGS_PROVIDER=hash (офлайн-режим)"
+    sed -i "s/^LLM_PROVIDER=.*/LLM_PROVIDER=none/; s/^EMBEDDINGS_PROVIDER=.*/EMBEDDINGS_PROVIDER=hash/" .env
+  fi
+fi
+
+mkdir -p certs
+if [[ ! -f certs/russian_trusted_root_ca.pem ]]; then
+  bash scripts/get-gigachat-cert.sh || say "Сертификат не скачан — остаётся GIGACHAT_VERIFY_SSL=false"
+fi
+
+say "Сборка и запуск контейнеров"
+docker compose up -d --build
+
+say "Жду готовности API…"
+for _ in $(seq 1 60); do
+  if curl -fsS http://localhost:8000/health >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+curl -fsS http://localhost:8000/health && echo
+
+admin_key=$(grep -E '^BOOTSTRAP_ADMIN_KEY=' .env | cut -d= -f2-)
+cat <<EOF
+
+  Web-интерфейс:  http://localhost:${WEB_PORT:-3000}
+  Swagger (API):  http://localhost:8000/docs
+  Ключ администратора: ${admin_key}  (в UI: кнопка «Ключи»)
+  Демо-ключи: агент rh_demo_assistant · ИБ rh_demo_secops · владелец знаний rh_demo_owner
+
+EOF
