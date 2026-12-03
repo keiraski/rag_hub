@@ -21,6 +21,9 @@
 * `internal/ingestion/orchestrator.go` → SHA-256 дедупликация, версионирование `v1→v2`, `bm25_only` fallback, safety-net hook → `Orchestrator`, `IngestDocument()`
 * `internal/scheduler/sync_scheduler.go` → Планировщик синхронизации источников (`sync_jobs`, `SoftDeleteMissing`) → `SyncManager`
 * `internal/scheduler/retention_job.go` → 30-day physical purge runner → `RetentionRunner`, `RunPurge()`
+* `internal/security/dlp/engine.go`, `validators.go`, `linter.go`, `prompt_guard.go`, `engine_test.go` → Single-pass RE2 DLP, валидаторы Luhn/INN/SNILS, статический линтер, `PromptGuard` → `Engine`, `Sanitize()`, `TestSample()`
+* `internal/security/rbac/policy.go`, `policy_test.go` → RBAC PolicyEngine (`User ∩ AgentScope`, `explicit deny`, admin isolation) → `Engine`, `ResolveAllowedDocuments()`, `CheckDocumentAccess()`
+* `internal/security/auth/jwt.go`, `jwt_test.go` → HS256 JWT + проверка отзыва сессии (`jti`) → `JWTService`, `Issue()`, `Verify()`
 * `internal/monitoring/metrics.go` → Prometheus `/metrics` → `Metrics`, `NewMetrics()`, `Handler()`
 
 ## Воркер парсинга и NLP (`ingestion/`) и Демо-данные (`demo_data/`)
