@@ -1,6 +1,9 @@
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    FASTEMBED_CACHE_PATH=/app/models
+
+ARG PRELOAD_LOCAL_MODEL=false
 
 RUN groupadd -g 10001 appgroup \
     && useradd -u 10001 -g appgroup -m -s /bin/sh appuser \
@@ -10,6 +13,11 @@ RUN groupadd -g 10001 appgroup \
 WORKDIR /app
 COPY ingestion/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
+
+RUN if [ "$PRELOAD_LOCAL_MODEL" = "true" ]; then \
+        python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='intfloat/multilingual-e5-small', cache_dir='/app/models')"; \
+        chown -R appuser:appgroup /app/models; \
+    fi
 
 COPY --chown=appuser:appgroup ingestion/app /app/app
 COPY --chown=appuser:appgroup certs/russian_trusted_root_ca.pem /app/certs/russian_trusted_root_ca.pem

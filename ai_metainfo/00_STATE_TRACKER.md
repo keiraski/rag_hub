@@ -1,31 +1,25 @@
 # Бортовой журнал состояния (State Tracker — RAG Hub)
 
 ## CURRENT_STATUS
-* **Текущий этап:** **Этап 0 завершён (в части кода, Docker-образов и локальных unit-тестов)**; живой runtime-прогон контейнеров и live ParadeDB smoke test отложены по команде пользователя («давай без запуска пока»).
-* **Следующий шаг:** **Этап 1 — Шаг 1.1** (`ingestion/` парсеры PDF/DOCX/HTML/MD/TXT и `chunker.py`) либо запуск `make up && make test-db` по готовности пользователя.
-* **Блокеры:** Существующий локальный `.env` содержит строки не-dotenv формата (`🧠 ...`), поэтому при работе с Compose нужно использовать `--env-file .env.example` (или привести `.env` к формату `KEY=VALUE`).
+* **Текущий этап:** **Этап 1 (Ingestion, коннекторы и жизненный цикл)** — реализован весь кодовый контур (Python-воркер парсинга/чанкинга/NER/эмбеддингов, Go `IngestionClient` multipart, `Orchestrator`, коннекторы GitHub/YandexDisk/DemoSeed, `SourceRepo`/`DocumentRepo`, `SyncManager` и `RetentionRunner`, синтетический `demo_data/`).
+* **Следующий шаг:** Прогон `pytest -q` в `ingestion/` + живой интеграционный прогон на ParadeDB (`make up && make test-db`), затем переход к **Этапу 2** (`Auth/RBAC`, `RE2 DLP`, `Светофор ИБ`).
+* **Блокеры:** На хосте не установлен `pytest` вне Docker (`py_compile` на всех Python-файлах прошёл; контейнеры не запускаются по запросу пользователя).
 
 ## STEP_CHECKLIST
-### Шаг 0.0 (Синхронизация контрактов и инициализация)
-- [x] Проведён аудит `ARCHITECTURE.md` и `AGENT_RULES.md` + сверка с `Кейс №1.docx`.
-- [x] Зафиксированы архитектурные решения `Д-01..Д-14`.
-- [x] Обновлены `ARCHITECTURE.md` и `AGENT_RULES.md`.
-- [x] Созданы `ai_metainfo/00_STATE_TRACKER.md`, `01_REPO_MAP.md`, `02_DECISIONS_LOG.md`.
-
 ### Этап 0 (Каркас, ParadeDB PG17, `pkg/` и Миграции)
-- [x] Шаг 0.1: `docker-compose.yml`, `Dockerfile` (`Go 1.27+`, `CGO_ENABLED=0`), `ingestion/Dockerfile`, `Makefile`, `.env.example`, `certs/russian_trusted_root_ca.pem`, `go.mod`, `embed.go`, `web/dist/index.html`, `/health`. Образы `rag_hub-rag-hub` и `rag_hub-ingestion-worker` собраны, `paradedb/paradedb:latest-pg17` скачан; контейнеры остановлены по запросу пользователя.
-- [x] Шаг 0.2: `pkg/logger`, `pkg/crypto`, `pkg/httputil`, `internal/domain/entity`, `internal/domain/ports` + unit-тесты ($\ge 88\%$ покрытия).
-- [x] Шаг 0.3: `migrations/001..004_*.sql` (`//go:embed`), `migrator.go`, `metrics.go` (`/metrics`), `cmd/rag-hub/main.go`.
-- [ ] Live runtime check: `make test-db` (`TestParadeDBMigrationsBM25AndVectorSmoke` пока skipped без запущенного контейнера БД).
+- [x] Шаги 0.1–0.3 реализованы, Docker-образы собраны, Go unit-тесты (`pkg/*` >= 88.7%, `metrics` 100%) пройдены.
+
+### Этап 1 (Ingestion, коннекторы и жизненный цикл)
+- [x] Шаг 1.1: Python-парсеры (`pymupdf_router.py` + `pdfplumber`, `docx_parser.py`, `html_parser.py`, `md_parser.py`, `txt_parser.py`) и `chunker.py` (overlap, Table Header Injection, token-budget, protected spans, `pages[]`).
+- [x] Шаг 1.2: `entities.py` (`abbr_align` + `pymorphy3[fast]` + secret-scrubbing), `embeddings.py` (`fastembed` ONNX + `gigachat` + `openai_compat` с префиксами `query:`/`passage:`), `main.py` (`/parse` multipart, `/embed`, `/analyze-query`, `/health`), тесты в `ingestion/tests/`.
+- [x] Шаг 1.3: Go `IngestionClient`, `Orchestrator` (SHA-256, v1→v2, `bm25_only` fallback, `soft_deleted` защита), коннекторы (`github.go`, `yandex_disk.go`, `demo_seed.go`, `Registry`) + `demo_data/`.
+- [x] Шаг 1.4: `SourceRepo`, `DocumentRepo` (`doc_repo.go` + `doc_repo_save.go`), `SyncManager` (`sync_jobs`, `SoftDeleteMissing`), `RetentionRunner` (`PurgeExpired`) + unit-тесты.
+- [ ] Прогон `pytest -q` (в `ingestion/.venv` или Docker) и live Postgres тест `SourceRepo`/`DocumentRepo`.
 
 ## STRATEGY_&_DECISIONS
-* **Д-01..Д-14:** См. [`ai_metainfo/02_DECISIONS_LOG.md`](./02_DECISIONS_LOG.md).
-* **Д-15 (Порт и `env_file` в `docker-compose.yml`):** На хосте занят `5432`, поэтому внешний порт `postgres` привязан к `127.0.0.1:${POSTGRES_PORT:-55432}:5432` (внутри Docker сети остаётся `5432`). В `env_file` указан опциональный `.env.local` вместо `.env`, чтобы не блокироваться на пользовательском `.env`.
+* **Д-01..Д-15:** См. [`ai_metainfo/02_DECISIONS_LOG.md`](./02_DECISIONS_LOG.md) и `00_STATE_TRACKER`.
+* **Д-16:** `doc_repo.go` разделён на `doc_repo.go` (CRUD/SoftDelete/Purge) и `doc_repo_save.go` (`SaveParsedVersionTx` + граф) для соблюдения лимита $\le 300$ строк/файл.
 
 ## INTERNAL_CONTEXT
-* **Окружение Debian 13 (`trixie`):** `go1.27.3`, `Python 3.13.5`, `bun 1.4.4`, `docker 26.1.5+dfsg1`, `gcc`/`clang`.
-* **Статус тестов Этапа 0:**
-  * `CGO_ENABLED=0 go build ./...` — PASS.
-  * `CGO_ENABLED=1 go vet ./...` — PASS.
-  * `CGO_ENABLED=1 go test -race -count=1 -cover ./...` — PASS (`pkg/crypto` 89.3%, `pkg/httputil` 91.2%, `pkg/logger` 88.7%, `internal/monitoring` 100.0%, `internal/storage/postgres` unit-тест порядка миграций PASS / live DB smoke test `SKIP`).
-  * `docker compose --env-file .env.example build` — все 3 образа собраны/скачаны; стек остановлен командой `down` по просьбе пользователя.
+* `CGO_ENABLED=0 go build ./...`, `CGO_ENABLED=1 go vet ./...`, `CGO_ENABLED=1 go test -race -count=1 -cover ./...` — PASS (`connectors` 72.5%, `ingestion` 71.3%, `scheduler` 40.6%, `monitoring` 100%, `pkg/*` >= 88.7%).
+* `python3 -m py_compile` на всех файлах `ingestion/` — PASS (`PY_SYNTAX_OK`); `pytest` отложен до поднятия `ingestion/.venv` или Docker.
