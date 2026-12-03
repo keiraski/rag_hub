@@ -27,7 +27,10 @@ make setup      # .env со случайными секретами, ключ Gi
 Профили эмбеддингов (`EMBEDDINGS_PROVIDER`): `gigachat` (основной, при сбое — локальная модель), `local`
 (`intfloat/multilingual-e5-small` на CPU, ~120 МБ, скачивается один раз в том `models`, дальше офлайн), `hash` —
 только тесты. Если векторы недоступны, поиск работает в режиме `bm25_graph_fallback` без ошибки.
-Без ключа GigaChat ответ `/answer` строится экстрактивно.
+LLM для `/answer` (`LLM_PROVIDER`): `gigachat` или `anthropic` (Claude, по умолчанию `claude-opus-5-5`, ключ
+`ANTHROPIC_API_KEY` из console.anthropic.com); без LLM ответ строится экстрактивно. При сбое LLM (ключ, сеть, TLS)
+ответ тоже строится из фрагментов со статусом `llm_error`, а не ошибкой 500. После правки `.env`:
+`docker compose up -d --force-recreate api`.
 
 > Обновление со старой версии: схема БД изменилась. В демо-режиме (`SEED_DEMO=true`) API пересоздаст БД сам;
 > иначе — `make reset`.

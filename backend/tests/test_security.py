@@ -224,3 +224,60 @@ def test_bm25_graph_fallback(client, monkeypatch):
     r = retrieve(client, "ivan.petrov", "За сколько дней подавать заявку на отпуск?")
     assert r["strategy"] == "bm25_graph_fallback" and r["fallback_reason"] and r["results"]
     assert "vector" not in r["results"][0]["channels"]
+
+
+def test_llm_failure_is_not_500(client, monkeypatch):
+    """Сбой GigaChat (сеть, TLS, OAuth) или его конфигурации → ответ из фрагментов со статусом llm_error, не 500."""
+    import httpx
+
+    import app.rag.answer as answer
+
+    class Broken:
+        def chat(self, *a, **kw):
+            raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED]")
+
+    monkeypatch.setattr(answer, "get_llm", lambda: Broken())
+    q = {"question": "За сколько дней подавать заявку на отпуск?"}
+    r = client.post("/api/v1/answer", json=q, headers=agent("ivan.petrov"))
+    assert r.status_code == 200 and r.json()["status"] == "llm_error" and r.json()["citations"]
+    assert r.json()["model"] == "extractive-fallback"
+
+    def boom():
+        raise FileNotFoundError("ca bundle")
+
+    monkeypatch.setattr(answer, "get_llm", boom)
+    r = client.post("/api/v1/answer", json=q, headers=agent("ivan.petrov"))
+    assert r.status_code == 200 and r.json()["status"] == "llm_error"
+
+
+def test_anthropic_provider_mapping(monkeypatch):
+    """LLM_PROVIDER=anthropic: system уходит отдельным полем, ответ и usage приводятся к общему формату,
+    refusal и ошибки API превращаются в AnthropicLLMError (→ ответ из фрагментов, не 500)."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from app.config import Settings
+    from app.llm import anthropic_llm
+
+    s = Settings(llm_provider="anthropic", anthropic_api_key="sk-ant-test", anthropic_fallbacks=False)
+    client = anthropic_llm.AnthropicClient(s)
+    seen = {}
+
+    def create(**kw):
+        seen.update(kw)
+        return SimpleNamespace(stop_reason="end_turn", model=kw["model"],
+                               content=[SimpleNamespace(type="text", text="Ответ [1]")],
+                               usage=SimpleNamespace(input_tokens=100, output_tokens=20))
+
+    monkeypatch.setattr(client.client.messages, "create", create)
+    r = client.chat([{"role": "system", "content": "SYS"}, {"role": "user", "content": "Вопрос"}])
+    assert r == {"content": "Ответ [1]", "finish_reason": "end_turn", "model": "claude-opus-5-5",
+                 "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}}
+    assert seen["system"] == "SYS" and seen["messages"] == [{"role": "user", "content": "Вопрос"}]
+    assert seen["output_config"] == {"effort": "medium"}
+
+    monkeypatch.setattr(client.client.messages, "create", lambda **kw: SimpleNamespace(
+        stop_reason="refusal", stop_details=SimpleNamespace(category="cyber"), content=[], model=kw["model"]))
+    with pytest.raises(anthropic_llm.AnthropicLLMError, match="refusal"):
+        client.chat([{"role": "user", "content": "x"}])

@@ -47,17 +47,29 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
     """hits уже прошли DLP на лету (маскирование по эффективным правилам каждого документа)."""
     if not hits:
         return {"answer": NO_ANSWER, "status": "no_answer", "citations": [], "model": None, "usage": {}}
-    llm = get_llm()
     t0 = time.perf_counter()
-    model, usage, status = None, {}, "answered"
+    try:
+        llm = get_llm()
+    except Exception as exc:  # ошибка конфигурации клиента — не роняем запрос
+        log.exception("LLM client init failed")
+        llm, init_error = None, str(exc)[:300]
+    else:
+        init_error = None
+    model, usage, status, llm_error = None, {}, "answered", None
     if llm is None:
         answer, model = extractive_answer(hits), "extractive"
+        if init_error:
+            model, status, llm_error = "extractive-fallback", "llm_error", init_error
     else:
         try:
             r = llm.chat(build_prompt(question_masked, hits))
             answer, model, usage = r["content"], r["model"], r.get("usage", {})
-        except GigaChatError as exc:
-            log.warning("LLM error: %s", exc)
+        except Exception as exc:  # любой сбой LLM (OAuth, сеть, TLS, формат) → ответ из фрагментов, не 500
+            llm_error = str(exc)[:300]
+            if isinstance(exc, GigaChatError):
+                log.warning("LLM error: %s", llm_error)
+            else:
+                log.exception("LLM error (unexpected): %s", llm_error)
             answer, model, status = extractive_answer(hits), "extractive-fallback", "llm_error"
     latency = round((time.perf_counter() - t0) * 1000, 1)
     ctx.spans["llm"] = latency
@@ -81,6 +93,7 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
     ]
     log_event(db, "generation", ctx, action="answer", status=status, latency_ms=latency,
               tokens=usage.get("total_tokens"),
-              data={"model": model, "usage": usage, "citations": [c["document_id"] for c in citations],
+              data={"model": model, "usage": usage, "llm_error": llm_error,
+                    "citations": [c["document_id"] for c in citations],
                     "context_chunks": [h.chunk_id for h in hits]})
     return {"answer": answer, "status": status, "citations": citations, "model": model, "usage": usage}

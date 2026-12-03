@@ -66,10 +66,11 @@ app.include_router(mcp.router)
 def health():
     s = get_settings()
     from .llm.embeddings import status
+    from .llm.provider import llm_status
 
     emb = status()
     return {"status": "ok", "db": "postgresql" if s.is_postgres else "sqlite",
-            "llm": s.llm_provider if s.gigachat_auth_key else "none",
+            "llm": llm_status(),
             "embeddings": emb["active"] or f"{emb['provider']} (недоступно — bm25_graph_fallback)",
             "embeddings_status": emb}
 

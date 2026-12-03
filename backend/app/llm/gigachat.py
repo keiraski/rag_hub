@@ -1,6 +1,8 @@
 """Клиент GigaChat API: OAuth-токен (30 мин, с кешем), chat/completions, embeddings."""
 from __future__ import annotations
 
+import logging
+import os
 import threading
 import time
 import uuid
@@ -8,6 +10,9 @@ import uuid
 import httpx
 
 from ..config import Settings
+
+
+log = logging.getLogger("raghub.gigachat")
 
 
 class GigaChatError(RuntimeError):
@@ -22,10 +27,24 @@ class GigaChatClient:
         self._token: str | None = None
         self._expires_at = 0.0
         self._lock = threading.Lock()
-        verify: bool | str = settings.gigachat_ca_bundle or settings.gigachat_verify_ssl
+        verify: bool | str = settings.gigachat_verify_ssl
+        if settings.gigachat_ca_bundle:
+            if os.path.isfile(settings.gigachat_ca_bundle):
+                verify = settings.gigachat_ca_bundle
+            else:
+                log.warning("GIGACHAT_CA_BUNDLE=%s не найден — используется GIGACHAT_VERIFY_SSL=%s",
+                            settings.gigachat_ca_bundle, settings.gigachat_verify_ssl)
         self._http = httpx.Client(timeout=settings.gigachat_timeout, verify=verify)
 
     def _get_token(self, force: bool = False) -> str:
+        try:
+            return self._get_token_raw(force)
+        except GigaChatError:
+            raise
+        except (httpx.HTTPError, KeyError, ValueError) as exc:  # сеть, TLS, таймаут, неожиданный ответ
+            raise GigaChatError(f"OAuth GigaChat недоступен: {type(exc).__name__}: {exc}") from exc
+
+    def _get_token_raw(self, force: bool = False) -> str:
         with self._lock:
             if not force and self._token and time.time() < self._expires_at - 60:
                 return self._token
@@ -48,6 +67,14 @@ class GigaChatClient:
             return self._token
 
     def _post(self, path: str, payload: dict) -> dict:
+        try:
+            return self._post_raw(path, payload)
+        except GigaChatError:
+            raise
+        except (httpx.HTTPError, KeyError, ValueError) as exc:
+            raise GigaChatError(f"GigaChat {path} недоступен: {type(exc).__name__}: {exc}") from exc
+
+    def _post_raw(self, path: str, payload: dict) -> dict:
         for attempt in (0, 1):
             token = self._get_token(force=attempt == 1)
             r = self._http.post(
@@ -69,7 +96,10 @@ class GigaChatClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
         })
-        choice = data["choices"][0]
+        try:
+            choice = data["choices"][0]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise GigaChatError(f"GigaChat: неожиданный ответ chat/completions: {str(data)[:200]}") from exc
         return {
             "content": choice["message"]["content"],
             "finish_reason": choice.get("finish_reason"),

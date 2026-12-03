@@ -19,8 +19,14 @@ class Settings(BaseSettings):
     demo_data_dir: str = "../demo_data"
     cors_origins: str = "*"
 
-    # LLM
-    llm_provider: str = "none"  # gigachat | none
+    # LLM: gigachat | anthropic | none
+    llm_provider: str = "none"
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-opus-5-5"
+    anthropic_effort: str = "medium"  # low | medium | high | xhigh | max
+    anthropic_max_tokens: int = 16000
+    anthropic_timeout: float = 120.0
+    anthropic_fallbacks: bool = True
     gigachat_auth_key: str = ""
     gigachat_scope: str = "GIGACHAT_API_PERS"
     gigachat_model: str = "GigaChat"
