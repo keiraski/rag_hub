@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raghub}
       POSTGRES_DB: ${POSTGRES_DB:-raghub}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata17:/var/lib/postgresql/data
     ports:
       - "127.0.0.1:5432:5432"
     security_opt: ["no-new-privileges:true"]
@@ -48,5 +48,5 @@ services:
     security_opt: ["no-new-privileges:true"]
 
 volumes:
-  pgdata:
+  pgdata17:   # отдельный том под PostgreSQL 17 (старый pgdata от pg16 несовместим)
   models:
