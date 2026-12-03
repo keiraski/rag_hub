@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-from .api import admin, agent
+from .api import admin, agent, mcp
 from .config import get_settings
 from .db import SessionLocal, init_db
 from .seed import bootstrap, seed_demo
@@ -42,6 +42,7 @@ app.add_middleware(
 )
 app.include_router(agent.router)
 app.include_router(admin.router)
+app.include_router(mcp.router)
 
 
 @app.get("/health", tags=["system"])

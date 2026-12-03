@@ -53,7 +53,7 @@ flowchart TB
 | Полнотекстовый индекс | BM25 (Okapi) по разрешённым фрагментам | `backend/app/retrieval/bm25.py` |
 | Политика доступа | RBAC: роль × источник × действие, deny-by-default, агент ∩ пользователь, классификация документов | `backend/app/policy/` |
 | Retrieval API | REST `/api/v1/*`, гибрид BM25 + вектор, слияние RRF, rerank | `backend/app/api/`, `backend/app/retrieval/hybrid.py` |
-| Агенты / MCP-клиенты | демо-чат + любой HTTP-агент; MCP — этап 2 | `frontend/` |
+| Агенты / MCP-клиенты | демо-чат, любой HTTP-агент, MCP-клиенты через `/mcp` (Streamable HTTP) | `frontend/`, `backend/app/api/mcp.py` |
 | Мониторинг (сквозной) | события аудита в БД + агрегаты для дашборда + `/metrics` (Prometheus) | `backend/app/audit/` |
 | Admin UI (сквозной) | мастер источников, каталог, матрица ролей, редактор/тестер regex, дашборд | `frontend/` |
 
@@ -194,7 +194,7 @@ sequenceDiagram
 6. Frontend: чат с переключением роли, тестер regex, матрица ролей, дашборд.
 7. README, отчёт о безопасности, негативные тесты.
 
-**Этап 2 (после MVP):** MCP-сервер, Celery/Redis и расписания, вебхуки, cross-encoder rerank, OpenTelemetry, Alembic-миграции, Jira/Confluence, OIDC для пользователей.
+**Этап 2 (после MVP):** Celery/Redis и расписания, вебхуки, cross-encoder rerank, OpenTelemetry, Alembic-миграции, Jira/Confluence, OIDC для пользователей.
 
 ## 12. Известные ограничения MVP
 - BM25 считается в процессе по разрешённым фрагментам: подходит для объёмов демо (до ~десятков тысяч фрагментов).

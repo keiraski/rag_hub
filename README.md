@@ -6,6 +6,7 @@
 
 - Архитектура, модель данных, роли, маскирование, поток запроса: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Демо-данные (синтетические): [demo_data/](demo_data/README.md)
+- Отчёт о безопасности (матрица ролей, regex-правила, негативные тесты, ограничения): [docs/SECURITY.md](docs/SECURITY.md)
 
 ## Быстрый старт на Linux (Docker Engine + compose v2)
 
@@ -84,7 +85,44 @@ curl -s localhost:8000/api/v1/search -H 'X-API-Key: rh_demo_assistant' -H 'X-On-
 | POST | `/api/v1/feedback` | «полезно / не полезно» |
 | * | `/api/v1/admin/...` | источники и синк, загрузка файлов, каталог, роли/гранты/ключи, матрица и проверка доступа, правила маскирования и тестер, аудит, метрики |
 
-## Что проверяют тесты (`backend/tests`, 30 тестов)
+## MCP-сервер
+
+RAG Hub — MCP-сервер (транспорт Streamable HTTP) по адресу `http://<host>:8000/mcp` (через веб — `:3000/mcp`).
+Аутентификация: `X-API-Key: <ключ агента>` или `Authorization: Bearer <ключ>`; `X-On-Behalf-Of: <пользователь>`
+сужает права до пересечения агент ∩ пользователь. Политика, маскирование и аудит — те же, что у REST.
+
+Инструменты: `ask_knowledge` (ответ с цитатами), `search_knowledge` (гибридный поиск), `get_document`,
+`list_sources`, `whoami`, `submit_feedback`.
+
+```bash
+# Claude Code
+claude mcp add --transport http rag-hub http://localhost:8000/mcp \
+  --header "X-API-Key: rh_demo_assistant" --header "X-On-Behalf-Of: ivan.petrov"
+```
+
+Claude Desktop / Cursor и другие клиенты без HTTP-транспорта — через прокси `mcp-remote`:
+
+```json
+{
+  "mcpServers": {
+    "rag-hub": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://localhost:8000/mcp",
+               "--header", "X-API-Key:rh_demo_assistant", "--header", "X-On-Behalf-Of:maria.ivanova"]
+    }
+  }
+}
+```
+
+Проверка вручную:
+
+```bash
+curl -s localhost:8000/mcp -H 'X-API-Key: rh_demo_assistant' -H 'X-On-Behalf-Of: ivan.petrov' \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_knowledge","arguments":{"question":"Как оформить отпуск?"}}}'
+```
+
+## Что проверяют тесты (`backend/tests`, 38 тестов)
 
 - маскирование: все пресеты, проверка Луна, приоритеты и пересечения, исключения, действия, тестер (ошибки regex, жадные выражения, ReDoS);
 - политика: deny-by-default, потолок классификации, агент ∩ пользователь, администратор без доступа к содержимому;
@@ -102,4 +140,4 @@ curl -s localhost:8000/api/v1/search -H 'X-API-Key: rh_demo_assistant' -H 'X-On-
 - [x] Ролевая политика, маскирование (2 рубежа), аудит, метрики, админ-API
 - [x] Web-интерфейс: чат с переключением пользователя, мастер источников, каталог, матрица ролей, тестер regex, дашборд, аудит
 - [x] Запуск на Linux: `make setup`, docker compose (db + api + web), режим без Docker
-- [ ] MCP-сервер, отчёт о безопасности
+- [x] MCP-сервер (`/mcp`, Streamable HTTP) и [отчёт о безопасности](docs/SECURITY.md)
