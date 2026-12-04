@@ -12,10 +12,14 @@ CONNECTOR_TYPES: dict[str, type[Connector]] = {
 }
 
 
+def default_secret(source_type: str) -> str | None:
+    """Токен из .env (GITHUB_TOKEN / NOTION_TOKEN), если у источника свой не задан."""
+    s = get_settings()
+    return {"github": s.github_token, "notion": s.notion_token}.get(source_type) or None
+
+
 def get_connector(source: Source) -> Connector:
     cls = CONNECTOR_TYPES.get(source.type)
     if cls is None:
         raise ValueError(f"неизвестный тип источника {source.type}")
-    s = get_settings()
-    secret = source.secret or {"github": s.github_token, "notion": s.notion_token}.get(source.type) or None
-    return cls(source.config or {}, secret)
+    return cls(source.config or {}, source.secret or default_secret(source.type))

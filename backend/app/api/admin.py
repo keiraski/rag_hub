@@ -15,6 +15,7 @@ from .. import alerts
 from ..audit import log_event
 from ..db import get_db
 from ..ingestion.connectors import CONNECTOR_TYPES, RawDocument
+from ..ingestion.connectors.registry import default_secret
 from ..ingestion.pipeline import ingest_document, soft_delete, start_sync
 from ..ingestion.remote import Item, RemoteError, expand, fetch
 from ..lifecycle import purge_expired
@@ -118,7 +119,7 @@ def connector_types(ctx: RequestContext = Depends(require("manage_sources"))):
 @router.post("/sources/check")
 def check_source(body: SourceCheck, ctx: RequestContext = Depends(require("manage_sources"))):
     try:
-        return CONNECTOR_TYPES[body.type](body.config, body.secret).check()
+        return CONNECTOR_TYPES[body.type](body.config, body.secret or default_secret(body.type)).check()
     except Exception as exc:  # мастер показывает ошибку пользователю
         return {"ok": False, "detail": str(exc)}
 

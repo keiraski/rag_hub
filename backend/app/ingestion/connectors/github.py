@@ -34,7 +34,16 @@ class GitHubConnector(Connector):
         with self._client() as c:
             r = c.get(f"/repos/{self.repo}")
             if r.status_code != 200:
-                return {"ok": False, "detail": f"GitHub ответил {r.status_code}: {r.json().get('message', '')}"}
+                if r.status_code in (403, 429) and r.headers.get("x-ratelimit-remaining") == "0":
+                    hint = ("лимит токена исчерпан, подождите до сброса" if self.secret else
+                            "без токена GitHub даёт 60 запросов в час на IP — укажите токен GitHub в поле «Токен» "
+                            "или GITHUB_TOKEN в .env")
+                    return {"ok": False, "detail": f"GitHub: превышен лимит запросов API ({hint})"}
+                try:
+                    msg = r.json().get("message", "")
+                except ValueError:
+                    msg = r.text[:200]
+                return {"ok": False, "detail": f"GitHub ответил {r.status_code}: {msg}"}
             info = r.json()
             return {"ok": True, "detail": f"{info['full_name']} ({'private' if info['private'] else 'public'}),"
                                           f" ветка {info['default_branch']}"}
