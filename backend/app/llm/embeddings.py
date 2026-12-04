@@ -1,5 +1,5 @@
-"""Эмбеддинги — гибридный профиль: GigaChat Embeddings API (основной), multilingual-e5-small на CPU
-(локальный резерв, работает без интернета после первой загрузки модели) и hash (только тесты/разработка).
+"""Эмбеддинги: multilingual-e5-small на CPU (основной профиль, работает без интернета после первой загрузки
+модели) и hash (только тесты/разработка). У Claude API нет эндпоинта эмбеддингов, поэтому векторы — локальные.
 
 Мягкая деградация: если провайдер недоступен, индексация идёт без векторов, а поиск переключается
 в режим bm25_graph_fallback (HTTP 200, без падения)."""
@@ -50,26 +50,6 @@ class HashEmbedder(Embedder):
 
     def embed(self, texts: list[str], kind: str = "passage") -> list[list[float]]:
         return [self._vec(t) for t in texts]
-
-
-class GigaChatEmbedder(Embedder):
-    batch = 16
-
-    def __init__(self):
-        from .gigachat import get_client
-
-        s = get_settings()
-        self.client = get_client(s)
-        self.model_name = f"gigachat:{s.gigachat_embeddings_model}"
-
-    def embed(self, texts: list[str], kind: str = "passage") -> list[list[float]]:
-        out: list[list[float]] = []
-        try:
-            for i in range(0, len(texts), self.batch):
-                out.extend(self.client.embeddings(texts[i:i + self.batch]))
-        except Exception as exc:  # сеть/ключ/квота
-            raise EmbeddingUnavailable(f"GigaChat Embeddings недоступен: {exc}") from exc
-        return out
 
 
 class LocalE5Embedder(Embedder):
@@ -143,17 +123,10 @@ def local_embedder(load: bool = True) -> LocalE5Embedder | None:
     return _local
 
 
-@lru_cache
-def _gigachat() -> GigaChatEmbedder:
-    return GigaChatEmbedder()
-
-
 def get_embedder() -> Embedder | None:
     """Активный профиль. None — векторный канал недоступен (поиск в режиме bm25_graph_fallback)."""
     s = get_settings()
-    if s.embeddings_provider == "gigachat" and s.gigachat_auth_key:
-        return _gigachat()
-    if s.embeddings_provider in ("local", "gigachat"):
+    if s.embeddings_provider == "local":
         return local_embedder()
     return _hash()
 
@@ -165,9 +138,6 @@ def _hash() -> HashEmbedder:
 
 def embedder_for_model(model: str) -> Embedder | None:
     """Эмбеддер, совместимый с векторами, уже лежащими в индексе (запрос и фрагменты — одной моделью)."""
-    s = get_settings()
-    if model.startswith("gigachat:") and s.gigachat_auth_key:
-        return _gigachat()
     if model.startswith("local:"):
         return local_embedder()
     if model.startswith("hash-"):
@@ -176,17 +146,14 @@ def embedder_for_model(model: str) -> Embedder | None:
 
 
 def embed_passages(texts: list[str]) -> tuple[list[list[float]] | None, str | None, str | None]:
-    """Векторизация при индексации с фолбэком: основной профиль → локальная модель → без векторов."""
-    primary = get_embedder()
-    errors = []
-    for emb in [primary, local_embedder() if get_settings().embeddings_provider == "gigachat" else None]:
-        if emb is None:
-            continue
-        try:
-            return emb.embed(texts, "passage"), emb.model_name, None
-        except EmbeddingUnavailable as exc:
-            errors.append(str(exc))
-    return None, None, "; ".join(errors) or _local_error or "эмбеддинги отключены"
+    """Векторизация при индексации; если модель недоступна — индексация без векторов (bm25_graph_fallback)."""
+    emb = get_embedder()
+    if emb is None:
+        return None, None, _local_error or "эмбеддинги отключены"
+    try:
+        return emb.embed(texts, "passage"), emb.model_name, None
+    except EmbeddingUnavailable as exc:
+        return None, None, str(exc)
 
 
 def status() -> dict:

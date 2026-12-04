@@ -35,7 +35,9 @@ class RetrieveHit(BaseModel):
     page_number: int | None = Field(None, description="Номер страницы PDF (1-based)")
     version: int
     text: str = Field(..., description="Фрагмент после DLP-маскирования на лету")
-    score: float = Field(..., description="Итоговая релевантность 0..1 (взвешенный RRF + rerank)")
+    score: float = Field(..., description="Итоговая релевантность 0..1 (взвешенный RRF + кросс-энкодер)")
+    rerank_score: float | None = Field(None, description="Логит кросс-энкодера: > 0 — уверенно по теме; ниже "
+                                                         "RERANK_MIN_SCORE фрагмент не выдаётся. None — без реранкера")
     bm25_score: float
     vector_similarity: float | None
     graph_depth: int | None = Field(None, description="Расстояние в графе сущностей (0 — сущность из запроса)")
@@ -55,7 +57,8 @@ class PolicyInfo(BaseModel):
 class RetrieveResponse(BaseModel):
     request_id: str
     query: str = Field(..., description="Запрос после маскирования")
-    strategy: str = Field(..., description="tri_hybrid | hybrid | bm25_graph_fallback | bm25 | vector")
+    strategy: str = Field(..., description="tri_hybrid | hybrid | bm25_graph_fallback (+rerank, если применён "
+                                           "кросс-энкодер) | bm25 | vector")
     fallback_reason: str | None = None
     policy: PolicyInfo
     results: list[RetrieveHit]
@@ -166,6 +169,27 @@ class PrincipalIn(BaseModel):
     roles: list[str] = Field(default_factory=list)
     password: str | None = Field(None, min_length=6, max_length=256, description="пароль входа в консоль (люди)")
     issue_key: bool = False
+    key_label: str | None = Field(None, max_length=128, description="подпись выпускаемого токена")
+    key_roles: list[str] = Field(default_factory=list,
+                                 description="роли доступа выпускаемого токена агента (скоуп токена)")
+
+
+class ImportUrlIn(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=20,
+                            description="ссылки: Яндекс Диск (файл или папка), Google Диск / Документы, "
+                                        "файл на GitHub, прямая ссылка на PDF/DOCX/MD/TXT/HTML или ZIP")
+    flags: list[str] = Field(default_factory=list, description="флаги чувствительности: PII_EMAIL, FIN_CARD…")
+
+
+class KeyIn(BaseModel):
+    label: str | None = Field(None, max_length=128, description="подпись токена, например «бот поддержки»")
+    roles: list[str] = Field(default_factory=list, description="роли доступа токена агента; пусто — агент "
+                                                                   "работает только от имени пользователя")
+
+
+class KeyPatch(BaseModel):
+    label: str | None = Field(None, max_length=128)
+    roles: list[str] | None = Field(None, description="новый набор ролей доступа токена")
 
 
 class PrincipalPatch(BaseModel):
@@ -192,7 +216,8 @@ class AclCellIn(BaseModel):
 
 
 class AclCheckIn(BaseModel):
-    user: str
+    user: str | None = Field(None, description="пользователь; вместе с key_id — пересечение прав")
+    key_id: str | None = Field(None, description="токен агента: проверка в пределах ролей токена")
     document_id: str | None = None
     source_id: str | None = None
     action: str = Field("read", pattern="^(search|read|manage_acl|manage_flags)$")

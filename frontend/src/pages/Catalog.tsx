@@ -376,6 +376,24 @@ function Inbox() {
   );
 }
 
+/** Название документа: для путей (GitHub и т. п.) — имя файла крупно, папка мелким моноширинным шрифтом. */
+function DocTitle({ title }: { title: string }) {
+  const cut = title.lastIndexOf("/");
+  if (cut <= 0 || title.includes(" ")) {
+    return (
+      <span className="cell-title clamp2" title={title}>
+        {title}
+      </span>
+    );
+  }
+  return (
+    <span className="cell-title" title={title}>
+      {title.slice(cut + 1)}
+      <span className="doc-path mono">{title.slice(0, cut + 1)}</span>
+    </span>
+  );
+}
+
 export default function CatalogPage() {
   const { key, session } = useSettings();
   const [sourceId, setSourceId] = useState("");
@@ -403,7 +421,9 @@ export default function CatalogPage() {
           </button>
           {sources.data?.map((s) => (
             <button key={s.id} className={`tree-item ${sourceId === s.id ? "is-active" : ""}`} onClick={() => setSourceId(s.id)}>
-              <span className="grow">{s.name}</span>
+              <span className="grow cell-clip" title={s.name} style={{ maxWidth: "none" }}>
+                {s.name}
+              </span>
               <span className="muted small">{s.documents}</span>
             </button>
           ))}
@@ -420,7 +440,7 @@ export default function CatalogPage() {
                   Мои
                 </button>
                 <button className={view === "trash" ? "on" : ""} onClick={() => setView("trash")}>
-                  🗑 Корзина
+                  Корзина
                 </button>
               </div>
               <input placeholder="Поиск по названию" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -429,19 +449,22 @@ export default function CatalogPage() {
         >
           <ErrorBox error={error} />
           {loading && !data && <Loading />}
-          {data && data.items.length === 0 && <Empty>{view === "trash" ? "Корзина пуста" : "Документов нет"}</Empty>}
+          {data && data.items.length === 0 && <Empty
+              icon="book"
+              hint={view === "trash" ? "Удалённые документы хранятся здесь 30 дней." : q ? "Ничего не нашлось по названию — измените запрос." : "Подключите источник или загрузите файлы в разделе «Источники»."}
+            >
+              {view === "trash" ? "Корзина пуста" : "Документов нет"}
+            </Empty>}
           {data && data.items.length > 0 && (
             <div className="matrix-wrap">
               <table className="table hover">
                 <thead>
                   <tr>
-                    <th>Документ</th>
-                    <th>Источник</th>
+                    <th className="col-doc">Документ</th>
+                    <th>Источник · владелец</th>
                     <th>Флаги</th>
-                    <th>Владелец</th>
                     <th>Статус</th>
-                    <th className="num">Версия</th>
-                    <th className="num">Обращений 30д</th>
+                    <th className="num" title="Обращений за 30 дней">30 дн.</th>
                     <th>{view === "trash" ? "Удалится" : "Индексация"}</th>
                   </tr>
                 </thead>
@@ -449,8 +472,8 @@ export default function CatalogPage() {
                   {data.items.map((d: any) => (
                     <tr key={d.id} onClick={() => setOpen(d.id)} className="clickable">
                       <td>
-                        <b>{d.title}</b>
-                        <div className="row gap-xs">
+                        <DocTitle title={d.title} />
+                        <div className="row gap-xs wrap">
                           {d.tags.map((l: string) => (
                             <span key={l} className="muted small">
                               #{l}
@@ -460,15 +483,18 @@ export default function CatalogPage() {
                           {d.blocked && <Badge kind="critical">заблокирован</Badge>}
                         </div>
                       </td>
-                      <td className="small">{d.source}</td>
+                      <td className="small">
+                        <div className="cell-clip" title={d.source}>
+                          {d.source}
+                        </div>
+                        <div className="muted mono">{d.owner || "—"}</div>
+                      </td>
                       <td>
                         <FlagList flags={d.flags} />
                       </td>
-                      <td className="small">{d.owner || "—"}</td>
-                      <td>
-                        <StatusBadge value={d.status} />
+                      <td className="nowrap">
+                        <StatusBadge value={d.status} /> <span className="muted small">v{d.version}</span>
                       </td>
-                      <td className="num">{d.version}</td>
                       <td className="num">{d.usage_30d}</td>
                       <td className="small">{view === "trash" ? fmtDate(d.purge_after) : fmtDate(d.indexed_at)}</td>
                     </tr>

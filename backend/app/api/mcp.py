@@ -1,7 +1,8 @@
 """MCP-сервер RAG Hub (Model Context Protocol, транспорт Streamable HTTP, ответы JSON).
 
-Подключение: POST /mcp, заголовок X-API-Key (или Authorization: Bearer <ключ>),
-опционально X-On-Behalf-Of — пользователь, от имени которого действует агент.
+Подключение: POST /mcp, токен агента в X-API-Key (или Authorization: Bearer <токен>). Права агента задаёт
+администратор ролями на токене; опционально X-User-ID / X-On-Behalf-Of — пользователь, тогда доступ равен
+пересечению прав пользователя и ролей токена.
 
 Инструменты вызывают те же функции, что и REST-контракт, поэтому ролевая политика,
 маскирование и аудит работают одинаково для обоих каналов: MCP не обходит платформу.
@@ -11,7 +12,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
@@ -25,12 +27,12 @@ from .schemas import AnswerRequest, FeedbackRequest, GraphExploreRequest, Search
 router = APIRouter(tags=["mcp"])
 
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
-SERVER_INFO = {"name": "rag-hub", "title": "RAG Hub — корпоративная база знаний", "version": "0.1.0"}
+SERVER_INFO = {"name": "rag-hub", "title": "RAG Hub — корпоративная база знаний", "version": "0.3.0"}
 INSTRUCTIONS = (
     "RAG Hub — единый слой корпоративных знаний (Wiki/Notion, GitHub, файлы). "
     "Для ответа на вопрос используйте ask_knowledge (ответ с цитатами [n]); для сырых фрагментов — "
-    "search_knowledge (Tri-Hybrid, цитаты со страницами); связи — explore_entity_graph; текст — get_document_section. Доступ равен правам пользователя "
-    "(X-On-Behalf-Of); чувствительные данные замаскированы ([EMAIL], ***, [TOKEN]) — не пытайтесь их восстановить."
+    "search_knowledge (Tri-Hybrid, цитаты со страницами); связи — explore_entity_graph; текст — get_document_section. Доступ ограничен ролями токена агента "
+    "(и правами пользователя, если передан X-User-ID) — проверить можно через whoami; чувствительные данные замаскированы ([EMAIL], ***, [TOKEN]) — не пытайтесь их восстановить."
 )
 
 _RO = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
@@ -110,7 +112,7 @@ TOOLS: list[dict] = [
     {
         "name": "whoami",
         "title": "Мои права",
-        "description": "Пользователь, роли и эффективные права (у агента нет своих прав — права пользователя).",
+        "description": "Агент, роли токена, пользователь (если передан) и доступные источники.",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": _RO,
     },
@@ -260,8 +262,16 @@ def _handle(msg: Any, ctx: RequestContext, db: Session) -> dict | None:
     return _err(mid, -32601, f"Метод не поддерживается: {method}")
 
 
-@router.post("/mcp", summary="MCP endpoint (Streamable HTTP, JSON-RPC 2.0)")
-def mcp_endpoint(request: Request, payload: Any = Body(None), db: Session = Depends(get_db)):
+@router.post("/mcp", summary="MCP endpoint (Streamable HTTP, JSON-RPC 2.0)",
+             openapi_extra={"requestBody": {"required": True, "content": {"application/json": {"schema": {
+                 "type": "object", "description": "JSON-RPC 2.0 сообщение или batch"}}}}})
+async def mcp_endpoint(request: Request, db: Session = Depends(get_db)):
+    # тело читаем сами: битый JSON — это JSON-RPC «Parse error» (-32700), а не 422 от FastAPI
+    raw = await request.body()
+    return await run_in_threadpool(_serve, request, raw, db)
+
+
+def _serve(request: Request, raw: bytes, db: Session):
     auth = request.headers.get("authorization", "")
     api_key = request.headers.get("x-api-key") or (auth[7:].strip() if auth.lower().startswith("bearer ") else None)
     try:
@@ -272,8 +282,12 @@ def mcp_endpoint(request: Request, payload: Any = Body(None), db: Session = Depe
     except HTTPException as exc:
         return JSONResponse(_err(None, -32001, str(exc.detail)), status_code=exc.status_code,
                             headers={"WWW-Authenticate": 'Bearer realm="rag-hub"'} if exc.status_code == 401 else None)
-    if payload is None:
+    try:
+        payload = json.loads(raw)
+    except ValueError:  # включая UnicodeDecodeError
         return JSONResponse(_err(None, -32700, "Parse error"), status_code=400)
+    if payload is None:
+        return JSONResponse(_err(None, -32600, "Invalid Request"), status_code=400)
     if isinstance(payload, list):
         responses = [r for r in (_handle(m, ctx, db) for m in payload) if r is not None]
         return JSONResponse(responses) if responses else Response(status_code=202)

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { PERSONA_ICON, Session, call } from "../api";
+import { BrandMark, Icon } from "../icons";
 import { Btn, ErrorBox } from "../ui";
 
 const PERSONA_TEXT: Record<string, string> = {
@@ -47,7 +48,7 @@ export default function LoginPage({ onLogin }: { onLogin: (s: Session) => void }
     <div className="login-page">
       <div className="login-box">
         <div className="brand login-brand">
-          <span className="logo">◆</span>
+          <BrandMark size={30} />
           <div>
             <b>RAG Hub</b>
             <span className="muted small">слой знаний для ИИ-агентов</span>
@@ -91,7 +92,9 @@ export default function LoginPage({ onLogin }: { onLogin: (s: Session) => void }
             <div className="persona-list">
               {demo.accounts.map((a: any) => (
                 <button key={a.name} className="persona-card" onClick={() => pick(a)} disabled={busy}>
-                  <span className="avatar">{PERSONA_ICON[a.persona]}</span>
+                  <span className="avatar">
+                    <Icon name={PERSONA_ICON[a.persona] || "user"} size={16} />
+                  </span>
                   <span className="grow">
                     <b>{a.display_name || a.name}</b>
                     <span className="muted small">

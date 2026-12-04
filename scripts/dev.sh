@@ -19,12 +19,6 @@ backend() {
   cd "$ROOT/backend"
   export DATABASE_URL="${DATABASE_URL:-sqlite:///./data/raghub.db}"
   export DEMO_DATA_DIR="$ROOT/demo_data"
-  # GIGACHAT_CA_BUNDLE из .env указывает на путь внутри контейнера — локально подставляем свой
-  if [[ -f "$ROOT/certs/russian_trusted_root_ca.pem" ]]; then
-    export GIGACHAT_CA_BUNDLE="$ROOT/certs/russian_trusted_root_ca.pem"
-  else
-    export GIGACHAT_CA_BUNDLE=""
-  fi
   exec .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 }
 

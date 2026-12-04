@@ -4,15 +4,16 @@ RAG Hub — self-hosted **Knowledge & Security Middleware** между корп�
 Платформа подключает источники, версионирует документы, выполняет **Tri-Hybrid поиск** (BM25 + вектор + граф
 сущностей), применяет **ACL от имени пользователя** и **DLP-маскирование на лету**, и отдаёт агенту проверенную
 подборку контекста (фрагменты, цитаты, страницы, разделы, связи графа, оценки) через **REST (OpenAPI 3.1)** и **MCP**.
-Генерация ответа (GigaChat) — опциональная демо-функция, основной контракт — `POST /api/v1/retrieve`.
+Генерация ответа (Claude API) — опциональная функция, основной контракт — `POST /api/v1/retrieve`.
 
 ## 1. Архитектурные инварианты
 
 1. **Middleware, а не чат-бот.** Агент получает подборку и сам строит ответ; `/answer` — демо.
 2. **Безопасность в детерминированном коде.** Политика, DLP и аудит — в ядре, одинаково для всех источников и
    агентов; никаких решений «в промпте».
-3. **У агента нет собственной роли.** Агент аутентифицируется ключом (идентификация клиента, аналитика), а все
-   проверки выполняются от имени пользователя (`X-User-ID` / `X-On-Behalf-Of`, в консоли — сессия).
+3. **Права агента — роли на его токене.** Администратор назначает токену агента роли доступа; без пользователя агент
+   видит только их скоуп, с `X-User-ID` / `X-On-Behalf-Of` — пересечение прав пользователя и токена. Токен без ролей
+   работает только от имени пользователя; административных действий у агента нет.
 4. **Сырое версионированное хранение + флаги + страховочный контур.** Исходный текст хранится полностью и
    маскируется только при выдаче и перед любым обращением к LLM. Владелец ставит флаги чувствительности; если
    ПДн/секрет найден в документе без флага, он всё равно маскируется, а ИБ получает 🟠/🔴.
@@ -31,12 +32,14 @@ RAG Hub — self-hosted **Knowledge & Security Middleware** между корп�
 
 | Слой | Технология |
 |---|---|
-| Разбор документов | PyMuPDF (постранично, заголовки по размеру шрифта) + pdfplumber для страниц с таблицами; python-docx; BeautifulSoup |
+| Разбор документов | PyMuPDF (постранично, заголовки по размеру шрифта, таблицы — детектором PyMuPDF в Markdown на своём месте); python-docx; BeautifulSoup |
 | Чанкинг | structure-aware: `section_path`, `page_number`, смещения; таблицы режутся по строкам с повтором шапки |
 | Морфология | pymorphy3 (леммы для BM25 в SQLite-режиме и для сопоставления запроса с сущностями) |
 | Полнотекст | PostgreSQL FTS: `to_tsvector('russian', section_path ‖ search_text)` + GIN, ранжирование `ts_rank_cd` (ParadeDB не используется) |
 | Векторы | pgvector, столбец без фиксированной размерности, частичный HNSW-индекс на каждую модель: `((embedding::vector(N)) vector_cosine_ops) WHERE embedding_model = '…'` |
-| Эмбеддинги | GigaChat Embeddings (основной) → `intfloat/multilingual-e5-small` (ONNX, CPU, ~120 МБ, офлайн после загрузки) → без векторов |
+| Rerank | кросс-энкодер `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` (ONNX int8, CPU): порядок и порог релевантности |
+| Эмбеддинги | `intfloat/multilingual-e5-small` (ONNX, CPU, ~120 МБ, офлайн после загрузки) → без векторов |
+| LLM | Claude API (Anthropic Messages API, `anthropic` SDK); без ключа — ответ из фрагментов |
 | Граф | `entities`, `entity_mentions`, `entity_edges` (provenance `document_id`), обход `WITH RECURSIVE` |
 | DLP | модуль `regex` с таймаутом 0,5 с, линтер ReDoS/жадности, валидатор Луна, 5 действий |
 | Секреты источников | AES-256-GCM (`cryptography`), ключ `MASTER_ENCRYPTION_KEY` |
@@ -45,9 +48,8 @@ RAG Hub — self-hosted **Knowledge & Security Middleware** между корп�
 
 Режим разработки и тестов: SQLite + Python-BM25 + косинус в Python + `hash`-эмбеддинги (без сети).
 
-GigaChat: OAuth `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`Basic`, `RqUID`, `scope`), токен 30 мин
-кешируется; `https://gigachat.devices.sberbank.ru/api/v1/{chat/completions,embeddings}`; TLS — сертификат
-НУЦ Минцифры (`make certs`).
+Claude API: в модель уходят только замаскированные DLP вопрос и фрагменты; модель, effort и лимит токенов — в `.env`
+(`ANTHROPIC_*`). У Claude API нет эндпоинта эмбеддингов, поэтому векторы строятся локально.
 
 ## 3. Модель данных (`backend/app/models.py`)
 
@@ -61,6 +63,7 @@ sources ──< documents ──< document_versions (raw_content — полны�
    │           entity_edges (from, to, relation, document_id — provenance для ACL)
    └ config_encrypted (AES-GCM: настройки + токен)
 
+api_keys (токены; role_ids — роли доступа токена агента, label)
 principals (user|agent) >──< roles (системные: platform_admin, security_officer, knowledge_owner, user;
                                      роли доступа: employee, engineer, …)
 acl_rules (subject role|user, resource source|document, actions[search, read, manage_acl, manage_flags],
@@ -97,21 +100,32 @@ sequenceDiagram
   participant S as Поиск (BM25 + вектор + граф)
   participant D as DLP
   participant L as Аудит/Светофор
-  A->>H: X-API-Key + X-User-ID, query
+  A->>H: токен агента (роли) [+ X-User-ID], query
   H->>D: маскировать запрос; детектор prompt-injection → 🔴
   H->>P: изоляция admin? → 403 admin_content_isolation + 🟠
   P-->>H: список разрешённых document_id (deny-by-default, explicit deny wins, владелец, deleted_at, blocked)
-  H->>S: каналы только по разрешённым документам → взвешенный RRF → rerank
+  H->>S: каналы только по разрешённым документам → взвешенный RRF → кросс-энкодер (порог «по теме»)
   S-->>H: фрагменты + Denied Demand (закрытые релевантные документы — только в журнал)
   H->>D: DLP на лету: правила флагов ∪ правила владельца ∪ глобальная страховка
   D-->>L: dlp_events (без значений), неразмеченные данные → 🟠/🔴
   H-->>A: подборка: текст, section_path, page_number, version, score, ranks, entities, policy, spans_ms
-  H->>L: api_request (spans_ms: auth, rbac, embed, bm25, vector, graph, rerank, dlp, llm), usage
+  H->>L: api_request (spans_ms: auth, rbac, embed, bm25, vector, graph, rerank, cross_encoder, dlp, llm), usage
 ```
 
 RRF: `score = Σ w_c / (k + rank_c)`, `k = 60`, веса `bm25=1.0, vector=1.0, graph=0.6` (`RRF_WEIGHTS`);
 нормировка на все запрошенные каналы, затем `0.7·RRF + 0.3·покрытие терминов + 0.05 за совпадение заголовка +
 0.02 за свежесть`. Если векторов нет (сеть, ключ, модель) — `strategy = bm25_graph_fallback`, HTTP 200.
+
+**Кросс-энкодер и порог релевантности** (`RERANKER_PROVIDER=local`): модель
+`cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` (Apache 2.0, многоязычная, ONNX int8 ~120 МБ, CPU) заново оценивает
+20 лучших кандидатов (`RERANK_CANDIDATES`) по паре «вопрос — очищенный DLP фрагмент». Фрагменты с логитом ниже
+`RERANK_MIN_SCORE = −3` не выдаются; порядок — по логиту плюс до 1 единицы за гибридную оценку; итоговая релевантность
+0..1 (0.5 — на пороге). Порог подобран на 30 вопросах: вопросы не по теме и к закрытым для пользователя документам
+дают −3.5…−6, ответы по теме — от −2 до +6. Если среди разрешённых документов подходящего нет, выдача пустая, а
+ответ — «в доступных вам источниках нет ответа»: без намёка, есть ли что-то в закрытых документах (такой спрос
+видит только ИБ в Denied Demand). Режимы `bm25` и `vector` не реранжируются — это чистые каналы для сравнения.
+Причина: косинус e5 у любого текста ~0.77 и выше, а BM25 цепляется за одно общее слово, поэтому без порога
+пользователь без доступа к нужному документу получал лучшие из нерелевантных фрагментов.
 
 ## 6. Политика доступа
 
@@ -152,7 +166,7 @@ RRF: `score = Σ w_c / (k + rank_c)`, `k = 60`, веса `bm25=1.0, vector=1.0, 
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/api/v1/retrieve` (`/search` — синоним) | Tri-Hybrid подборка с цитатами, страницами, связями, policy, dlp, spans |
-| POST | `/api/v1/answer` | демо-ответ GigaChat с цитатами |
+| POST | `/api/v1/answer` | ответ Claude с цитатами |
 | GET | `/api/v1/documents/{id}?version=&page=` | очищенный документ/страница/версия |
 | POST | `/api/v1/graph/explore` | подграф сущности в пределах прав |
 | GET | `/api/v1/sources`, `/api/v1/me` | доступные источники, эффективные права |

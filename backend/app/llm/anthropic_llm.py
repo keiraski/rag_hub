@@ -1,7 +1,7 @@
 """Claude (Anthropic Messages API) как облачная LLM для демо-ответа.
 
 В модель уходит только то, что уже прошло DLP: замаскированный вопрос и замаскированные фрагменты.
-Интерфейс совпадает с GigaChatClient.chat(): {"content", "model", "usage"}.
+Интерфейс chat(messages) -> {"content", "model", "usage"}.
 """
 from __future__ import annotations
 
@@ -10,12 +10,20 @@ import logging
 import anthropic
 
 from ..config import Settings
+from .base import LLMError
 
 log = logging.getLogger("raghub.anthropic")
 
 
-class AnthropicLLMError(RuntimeError):
+class AnthropicLLMError(LLMError):
     pass
+
+
+def _detail(exc: anthropic.APIStatusError) -> str:
+    """Текст ошибки от API (без ключа и тела запроса)."""
+    body = exc.body if isinstance(exc.body, dict) else {}
+    err = body.get("error") if isinstance(body.get("error"), dict) else {}
+    return str(err.get("message") or exc.message)[:300]
 
 
 class AnthropicClient:
@@ -46,9 +54,12 @@ class AnthropicClient:
         except anthropic.AuthenticationError as exc:
             raise AnthropicLLMError("Anthropic: неверный ANTHROPIC_API_KEY") from exc
         except anthropic.PermissionDeniedError as exc:
-            raise AnthropicLLMError(f"Anthropic: нет доступа к модели {self.s.anthropic_model}") from exc
+            # 403: организации/воркспейсу запрещён запрос (регион, верификация, настройки воркспейса) —
+            # точную причину пишет API, её и показываем
+            raise AnthropicLLMError(f"Anthropic 403 (запрос запрещён для этого ключа): {_detail(exc)}") from exc
         except anthropic.NotFoundError as exc:
-            raise AnthropicLLMError(f"Anthropic: модель {self.s.anthropic_model} не найдена") from exc
+            raise AnthropicLLMError(f"Anthropic: модель {self.s.anthropic_model} не найдена или недоступна "
+                                    f"организации: {_detail(exc)}") from exc
         except anthropic.RateLimitError as exc:
             raise AnthropicLLMError("Anthropic: превышен лимит запросов (429)") from exc
         except anthropic.APIStatusError as exc:

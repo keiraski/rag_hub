@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { call } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, ErrorBox, MaskedText, StatusBadge } from "../ui";
+import { Badge, Btn, Empty, ErrorBox, MaskedText, StatusBadge } from "../ui";
 
 const SUGGESTIONS = [
   "За сколько дней подавать заявку на отпуск?",
@@ -130,7 +130,11 @@ function SearchBlock({ msg }: { msg: Msg }) {
         <span className="muted small">{r.policy?.reason}</span>
         <Badge>{r.latency_ms} мс</Badge>
       </div>
-      {r.results.length === 0 && <div className="muted">Ничего не найдено в доступных вам документах.</div>}
+      {r.results.length === 0 && (
+        <Empty icon="search" hint="Переформулируйте вопрос или уточните термины. Если нужны другие источники — права выдаёт администратор платформы.">
+          Ничего не найдено в доступных вам документах.
+        </Empty>
+      )}
       {r.results.map((h: any, i: number) => (
         <div className="citation" key={h.chunk_id}>
           <div className="row between gap-s">

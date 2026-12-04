@@ -59,6 +59,10 @@ def test_errors(client):
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]).json()
     assert [x["id"] for x in batch] == [1, 2]
+    broken = client.post("/mcp", headers={**agent(), "Content-Type": "application/json"}, content=b"{not json")
+    assert broken.status_code == 400 and broken.json()["error"]["code"] == -32700
+    no_auth = client.post("/mcp", headers={"Content-Type": "application/json"}, content=b"{not json")
+    assert no_auth.status_code == 401  # сначала аутентификация: без токена сервер не разбирает тело
 
 
 def test_ask_with_citations_and_masking(client):

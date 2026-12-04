@@ -222,3 +222,36 @@ def test_feedback_and_dashboard(client):
     assert dict(m["by_agent"]).get("assistant-bot", 0) > 0
     assert any(d["document_id"] == unused["document_id"] for d in m["popularity"]["dead_knowledge"])
     assert m["popularity"]["top_documents"]
+
+
+def test_audit_grouped_by_request(client):
+    """Журнал по запросам: отказ — одна запись (итог запроса + решение политики с причиной), успешный ответ —
+    одна запись со всеми этапами; события без запроса (вход в консоль) — отдельными записями."""
+    q = {"question": "Как оформить отпуск?"}
+    denied = client.post("/api/v1/answer", json=q, headers=agent("guest")).json()
+    ok = client.post("/api/v1/answer", json=q, headers=agent("ivan.petrov")).json()
+    client.post("/api/v1/auth/login", json={"username": "secops", "password": "demo123"})
+
+    g = client.get(f"/api/v1/admin/audit?grouped=true&request_id={denied['request_id']}", headers=SECOPS).json()
+    assert g["total"] == 1
+    grp = g["items"][0]
+    assert grp["main"]["event_type"] == "api_request" and grp["main"]["status"] == "denied"
+    assert grp["decision"] == "deny" and "deny-by-default" in grp["deny_reason"]
+    assert {e["event_type"] for e in grp["events"]} >= {"policy_decision", "api_request"}
+
+    grp = client.get(f"/api/v1/admin/audit?grouped=true&request_id={ok['request_id']}",
+                     headers=SECOPS).json()["items"][0]
+    assert grp["decision"] == "allow" and grp["deny_reason"] is None and grp["main"]["status"] in ("answered", "ok")
+    assert {e["event_type"] for e in grp["events"]} >= {"policy_decision", "retrieval", "generation", "api_request"}
+
+    flat = client.get("/api/v1/admin/audit?limit=1000", headers=SECOPS).json()
+    groups = client.get("/api/v1/admin/audit?grouped=true&limit=1000", headers=SECOPS).json()
+    assert groups["total"] < flat["total"]  # события одного запроса схлопнуты
+    assert sum(len(x["events"]) for x in groups["items"]) == flat["total"]  # и ни одно не потерялось
+    logins = [x for x in groups["items"] if x["main"]["event_type"] == "auth"]
+    assert logins and all({e["event_type"] for e in x["events"]} == {"auth"} for x in logins)
+    ingests = [x for x in groups["items"] if x["main"]["event_type"] == "ingest"]  # без запроса — по одному
+    assert ingests and all(x["key"].startswith("#") and len(x["events"]) == 1 for x in ingests)
+    # фильтр отбирает группы, но в группе видны все её события
+    by_type = client.get("/api/v1/admin/audit?grouped=true&event_type=generation", headers=SECOPS).json()
+    assert by_type["items"] and all(len(x["events"]) > 1 for x in by_type["items"])

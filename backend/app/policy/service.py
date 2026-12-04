@@ -4,8 +4,8 @@ from __future__ import annotations
 from sqlalchemy import and_, false, not_, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import AclRule, Document, Principal
-from .engine import AclSpec, Permissions, RoleSpec, build_permissions
+from ..models import AclRule, ApiKey, Document, Principal, Role
+from .engine import AclSpec, Permissions, RoleSpec, build_permissions, for_token
 
 
 def load_permissions(db: Session, principal: Principal) -> Permissions:
@@ -19,8 +19,32 @@ def load_permissions(db: Session, principal: Principal) -> Permissions:
     return build_permissions(principal.name, principal.id if principal.kind == "user" else None, roles, rules)
 
 
+def token_roles(db: Session, key: ApiKey) -> list[Role]:
+    ids = list(key.role_ids or [])
+    return list(db.scalars(select(Role).where(Role.id.in_(ids)).order_by(Role.name))) if ids else []
+
+
+def load_token_permissions(db: Session, agent: Principal, key: ApiKey) -> Permissions | None:
+    """Права ролей, выданных токену агента. None — у токена нет ролей (агент действует только от имени
+    пользователя)."""
+    roles = token_roles(db, key)
+    if not roles:
+        return None
+    rules = [AclSpec(r.subject_type, r.subject_id, r.resource_type, r.resource_id, list(r.actions or []),
+                     r.effect, r.id)
+             for r in db.scalars(select(AclRule).where(AclRule.subject_type == "role",
+                                                       AclRule.subject_id.in_([r.id for r in roles])))]
+    return for_token(f"{agent.name}[{key.prefix}…]", [RoleSpec(r.name, r.id, []) for r in roles], rules)
+
+
 def document_condition(perms: Permissions, action: str):
-    """SQL-условие «документ разрешён»: (allow на источник ИЛИ на документ ИЛИ владелец) И НЕТ deny."""
+    """SQL-условие «документ разрешён»: (allow на источник ИЛИ на документ ИЛИ владелец) И НЕТ deny;
+    со скоупом токена агента — пересечение с правами токена."""
+    own = _own_condition(perms, action)
+    return and_(own, _own_condition(perms.scope, action)) if perms.scope is not None else own
+
+
+def _own_condition(perms: Permissions, action: str):
     if perms.admin_isolated:
         return false()
     allow = []

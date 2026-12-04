@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { call, fmtDate, useLoad } from "../api";
 import { useSettings } from "../App";
-import { Badge, Btn, Card, Empty, ErrorBox, FLAG_LABEL, Field, Loading, Modal, StatusBadge } from "../ui";
+import { Badge, Btn, Card, Empty, ErrorBox, Field, Loading, Modal, StatusBadge } from "../ui";
+import AddDocuments, { UploadBox } from "./AddDocuments";
 
 const TYPES = [
   { id: "notion", title: "Notion / Wiki", desc: "Страницы, доступные интеграции. Замена Confluence в рамках хакатона.", icon: "📝" },
@@ -35,62 +36,6 @@ const EMPTY: Form = {
   path: "",
   schedule: "manual",
 };
-
-/** Загрузка файлов с флагами чувствительности: владелец размечает данные в момент загрузки. */
-export function UploadBox({ sourceId, onDone }: { sourceId: string; onDone?: () => void }) {
-  const { key } = useSettings();
-  const [files, setFiles] = useState<FileList | null>(null);
-  const [flags, setFlags] = useState<string[]>([]);
-  const [res, setRes] = useState<any[] | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<any>(null);
-  const upload = async () => {
-    if (!files) return;
-    const form = new FormData();
-    Array.from(files).forEach((x) => form.append("files", x));
-    form.append("flags", flags.join(","));
-    setBusy(true);
-    setError(null);
-    try {
-      setRes(await call(`/api/v1/admin/sources/${sourceId}/upload`, { key, form }));
-      onDone?.();
-    } catch (e) {
-      setError(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="upload-box stack gap-s">
-      <input type="file" multiple accept=".pdf,.docx,.md,.txt,.html,.htm" onChange={(e) => setFiles(e.target.files)} />
-      <Field label="Флаги чувствительности" hint="что содержат файлы; неразмеченные ПДн и секреты всё равно маскируются, но рождают инцидент ИБ">
-        <div className="chips-inline">
-          {Object.entries(FLAG_LABEL).map(([k, v]) => (
-            <label key={k} className="check small">
-              <input type="checkbox" checked={flags.includes(k)} onChange={(e) => setFlags(e.target.checked ? [...flags, k] : flags.filter((x) => x !== k))} />
-              {v}
-            </label>
-          ))}
-        </div>
-      </Field>
-      <div>
-        <Btn kind="primary" onClick={upload} disabled={!files?.length || busy}>
-          {busy ? "Индексирую…" : "Загрузить и проиндексировать"}
-        </Btn>
-      </div>
-      <ErrorBox error={error} />
-      {res && (
-        <ul className="small">
-          {res.map((r) => (
-            <li key={r.file}>
-              {r.file}: <StatusBadge value={r.status === "error" ? "error" : "done"} /> {r.status} {r.error && <span className="text-critical">{r.error}</span>}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
 
 function toConfig(f: Form) {
   if (f.type === "github")
@@ -369,6 +314,7 @@ export default function SourcesPage() {
 
   return (
     <div className="stack">
+      {data && can("manage_sources", "upload_documents") && <AddDocuments sources={data} onDone={reload} />}
       <Card
         title="Подключённые источники"
         actions={
@@ -386,7 +332,7 @@ export default function SourcesPage() {
       >
         <ErrorBox error={error || msg} />
         {loading && !data && <Loading />}
-        {data && data.length === 0 && <Empty>Источников пока нет — подключите первый.</Empty>}
+        {data && data.length === 0 && <Empty icon="plug" hint="Мастер выше проведёт по шагам: тип, доступ, область, расписание, проверка.">Источников пока нет — подключите первый.</Empty>}
         {data && data.length > 0 && (
           <table className="table">
             <thead>

@@ -11,7 +11,7 @@ CONTENT_ACTIONS = ("search", "read")
 RESOURCE_ACTIONS = ("search", "read", "manage_acl", "manage_flags")
 ADMIN_ACTIONS = (
     "manage_sources", "manage_users", "manage_acl", "manage_flags", "manage_masking", "upload_documents",
-    "view_catalog", "view_metrics", "view_audit", "view_security", "view_denied_demand",
+    "view_catalog", "view_metrics", "view_audit", "view_security", "view_denied_demand", "manage_platform",
 )
 # системные роли, которые сами по себе никогда не дают доступа к содержимому знаний
 CONTENT_ISOLATED_ROLES = ("platform_admin", "security_officer")
@@ -59,12 +59,24 @@ class Permissions:
     deny_doc: dict[str, dict[str, str]] = field(default_factory=_bucket)
     owner_access: bool = True
     admin_isolated: bool = False  # platform_admin без отдельной роли чтения
+    # скоуп токена агента: если задан, доступ = права пользователя ∩ права ролей токена
+    scope: Permissions | None = None
 
     def has_content_rules(self) -> bool:
         return any(self.allow_src[a] or self.allow_doc[a] for a in CONTENT_ACTIONS)
 
     def check(self, action: str, source_id: str | None = None, document_id: str | None = None,
               owner_id: str | None = None) -> Decision:
+        decision = self._check(action, source_id, document_id, owner_id)
+        if not decision.allowed or self.scope is None or action in ADMIN_ACTIONS:
+            return decision
+        limit = self.scope.check(action, source_id, document_id, owner_id)
+        if not limit.allowed:
+            return Decision(False, f"вне скоупа токена агента: {limit.reason}", limit.rule)
+        return decision
+
+    def _check(self, action: str, source_id: str | None, document_id: str | None,
+               owner_id: str | None) -> Decision:
         if action in ADMIN_ACTIONS:
             if action in self.admin_actions:
                 return Decision(True, f"роль даёт право {action}", f"roles:{','.join(self.roles)}")
@@ -113,6 +125,15 @@ def build_permissions(principal: str, user_id: str | None, roles: list[RoleSpec]
                 target[action].setdefault(rule.resource_id, ref)
     # изоляция администратора: только platform_admin без отдельной роли с выданными скоупами
     perms.admin_isolated = "platform_admin" in names and not perms.has_content_rules()
+    return perms
+
+
+def for_token(agent_name: str, roles: list[RoleSpec], rules: list[AclSpec]) -> Permissions:
+    """Права токена агента: только роли доступа, выданные администратором этому токену. Административных
+    действий и прав владельца у агента нет; deny-by-default, explicit deny wins — как у пользователя."""
+    content_roles = [RoleSpec(r.name, r.id, []) for r in roles if r.name not in CONTENT_ISOLATED_ROLES]
+    perms = build_permissions(agent_name, None, content_roles, rules)
+    perms.owner_access = False
     return perms
 
 

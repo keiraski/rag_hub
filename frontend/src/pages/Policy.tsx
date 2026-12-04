@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { PERSONA_ICON, call, fmtDate, useLoad } from "../api";
+import { Icon } from "../icons";
 import { useSettings } from "../App";
 import { Badge, Btn, Card, Empty, ErrorBox, Field, Loading, Modal } from "../ui";
 
@@ -17,6 +18,7 @@ const ACTION_LABEL: Record<string, string> = {
   manage_acl: "ACL",
   manage_flags: "флаги",
   manage_masking: "DLP-правила",
+  manage_platform: "модель (LLM)",
   upload_documents: "загрузка файлов",
   view_catalog: "каталог",
   view_metrics: "KPI",
@@ -259,7 +261,7 @@ function UserEditor({ user, accessRoles, onClose, onSaved }: any) {
                 <input type="radio" name="persona" checked={form.persona === p.id} onChange={() => setForm({ ...form, persona: p.id })} />
                 <span>
                   <b>
-                    {PERSONA_ICON[p.id]} {p.label}
+                    <Icon name={PERSONA_ICON[p.id] || "user"} size={14} /> {p.label}
                   </b>
                   <span className="muted small">{p.hint}</span>
                 </span>
@@ -365,7 +367,7 @@ function Users() {
                   <div className="muted small mono">{u.name}</div>
                 </td>
                 <td>
-                  {PERSONA_ICON[u.persona]} {u.persona_label}
+                  <Icon name={PERSONA_ICON[u.persona] || "user"} size={14} /> {u.persona_label}
                 </td>
                 <td>{u.access_roles.length ? u.access_roles.map((r: string) => <Badge key={r}>{r}</Badge>) : <span className="muted small">нет — deny-by-default</span>}</td>
                 <td>
@@ -396,18 +398,69 @@ function Users() {
 
 // ---------------- Агенты ----------------
 
+const mcpUrl = () => `${window.location.origin}/mcp`;
+
+function McpHint({ apiKey }: { apiKey: string }) {
+  const cmd = `claude mcp add --transport http rag-hub ${mcpUrl()} --header "X-API-Key: ${apiKey}"`;
+  const json = JSON.stringify({ mcpServers: { "rag-hub": { type: "http", url: mcpUrl(), headers: { "X-API-Key": apiKey } } } }, null, 2);
+  return (
+    <div className="stack gap-xs small">
+      <span className="muted">Подключение агента по MCP (Claude Code):</span>
+      <code className="mono" style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{cmd}</code>
+      <span className="muted">или конфиг MCP-клиента (.mcp.json):</span>
+      <pre className="mono" style={{ margin: 0 }}>{json}</pre>
+      <span className="muted">
+        Права агента = роли токена. Если клиент передаёт <span className="mono">X-User-ID</span>, доступ = права пользователя ∩ роли токена.
+      </span>
+    </div>
+  );
+}
+
+function KeyRoles({ k, roles, editable, onSave }: { k: any; roles: any[]; editable: boolean; onSave: (r: string[]) => void }) {
+  const [edit, setEdit] = useState(false);
+  const [sel, setSel] = useState<string[]>(k.roles);
+  if (!edit)
+    return (
+      <span className="row gap-xs wrap">
+        {k.roles.length ? k.roles.map((r: string) => <Badge key={r} kind="info">{r}</Badge>) : <span className="muted">без ролей (только от имени пользователя)</span>}
+        {editable && !k.revoked && (
+          <Btn kind="ghost" small onClick={() => (setSel(k.roles), setEdit(true))}>
+            роли
+          </Btn>
+        )}
+      </span>
+    );
+  return (
+    <span className="row gap-xs wrap">
+      {roles.map((r) => (
+        <label key={r.name} className="check small" title={r.description || ""}>
+          <input type="checkbox" checked={sel.includes(r.name)} onChange={(e) => setSel(e.target.checked ? [...sel, r.name] : sel.filter((x) => x !== r.name))} /> {r.name}
+        </label>
+      ))}
+      <Btn small onClick={() => (onSave(sel), setEdit(false))}>
+        Сохранить
+      </Btn>
+      <Btn kind="ghost" small onClick={() => setEdit(false)}>
+        Отмена
+      </Btn>
+    </span>
+  );
+}
+
 function Agents() {
   const { key, can } = useSettings();
   const api = useApi();
   const ps = useLoad<any[]>(() => api("/api/v1/admin/principals"), [key]);
+  const rolesQ = useLoad<any[]>(() => api("/api/v1/admin/roles"), [key]);
   const [error, setError] = useState<any>(null);
-  const [newKey, setNewKey] = useState<string | null>(null);
-  const [form, setForm] = useState({ name: "", display_name: "" });
+  const [newKey, setNewKey] = useState<{ key: string; agent: string; roles: string[] } | null>(null);
+  const [form, setForm] = useState({ name: "", display_name: "", roles: [] as string[] });
   const editable = can("manage_users");
 
   if (ps.error) return <ErrorBox error={ps.error} />;
   if (!ps.data) return <Loading />;
   const agents = ps.data.filter((p) => p.kind === "agent");
+  const accessRoles = (rolesQ.data || []).filter((r) => !r.is_system);
 
   const run = async (fn: () => Promise<any>) => {
     setError(null);
@@ -420,16 +473,21 @@ function Agents() {
   };
 
   return (
-    <Card title="Агенты" actions={<span className="muted small">агент — не роль: права к знаниям он берёт у пользователя</span>}>
+    <Card title="Агенты" actions={<span className="muted small">права агента задаются ролями на его токене</span>}>
       <p className="muted small">
-        Агент подключается по API-ключу (REST или MCP) и передаёт пользователя в заголовке <span className="mono">X-On-Behalf-Of</span>. Права
-        ответа = права этого пользователя; без пользователя агент не видит ничего.
+        Агент подключается по REST или MCP (<span className="mono">{mcpUrl()}</span>) со своим токеном в <span className="mono">X-API-Key</span>. Администратор
+        назначает токену роли доступа (например, <span className="mono">employee</span>) — агент видит только источники этих ролей; административных
+        операций у агента нет. Если агент передаёт пользователя (<span className="mono">X-User-ID</span>), доступ — пересечение прав пользователя и ролей
+        токена. Токен без ролей работает только от имени пользователя.
       </p>
-      <ErrorBox error={error} />
+      <ErrorBox error={error || rolesQ.error} />
       {newKey && (
-        <div className="alert alert-ok">
-          <strong>Новый API-ключ (показывается один раз)</strong>
-          <code className="mono">{newKey}</code>
+        <div className="alert alert-ok stack gap-s">
+          <strong>
+            Новый токен агента {newKey.agent} (показывается один раз) · роли: {newKey.roles.join(", ") || "—"}
+          </strong>
+          <code className="mono">{newKey.key}</code>
+          <McpHint apiKey={newKey.key} />
           <Btn small onClick={() => setNewKey(null)}>
             Скрыть
           </Btn>
@@ -440,7 +498,7 @@ function Agents() {
           <thead>
             <tr>
               <th>Агент</th>
-              <th>Ключи</th>
+              <th>Токены и их роли</th>
               <th>Статус</th>
               {editable && <th />}
             </tr>
@@ -455,22 +513,39 @@ function Agents() {
                 <td className="small">
                   {a.keys.length === 0 && <span className="muted">нет</span>}
                   {a.keys.map((k: any) => (
-                    <div key={k.id} className="row gap-xs">
-                      <span className="mono">{k.prefix}…</span>
-                      {k.revoked ? <Badge kind="critical">отозван</Badge> : <span className="muted">исп. {fmtDate(k.last_used_at)}</span>}
-                      {editable && !k.revoked && (
-                        <Btn kind="ghost" small onClick={() => run(() => api(`/api/v1/admin/keys/${k.id}`, { method: "DELETE" }))}>
-                          отозвать
-                        </Btn>
-                      )}
+                    <div key={k.id} className="stack gap-xs" style={{ marginBottom: 6 }}>
+                      <div className="row gap-xs wrap">
+                        <span className="mono">{k.prefix}…</span>
+                        {k.label && <span>{k.label}</span>}
+                        {k.revoked ? <Badge kind="critical">отозван</Badge> : <span className="muted">исп. {fmtDate(k.last_used_at)}</span>}
+                        {editable && !k.revoked && (
+                          <Btn kind="ghost" small onClick={() => run(() => api(`/api/v1/admin/keys/${k.id}`, { method: "DELETE" }))}>
+                            отозвать
+                          </Btn>
+                        )}
+                      </div>
+                      <KeyRoles
+                        k={k}
+                        roles={accessRoles}
+                        editable={editable}
+                        onSave={(roles) => run(() => api(`/api/v1/admin/keys/${k.id}`, { method: "PATCH", body: { roles } }))}
+                      />
                     </div>
                   ))}
                 </td>
                 <td>{a.active ? <Badge kind="good">активен</Badge> : <Badge kind="critical">отключён</Badge>}</td>
                 {editable && (
                   <td className="nowrap">
-                    <Btn small onClick={() => run(async () => setNewKey((await api(`/api/v1/admin/principals/${a.id}/keys`, { method: "POST" })).api_key))}>
-                      Выпустить ключ
+                    <Btn
+                      small
+                      onClick={() =>
+                        run(async () => {
+                          const r = await api(`/api/v1/admin/principals/${a.id}/keys`, { body: { roles: [] } });
+                          setNewKey({ key: r.api_key, agent: a.name, roles: [] });
+                        })
+                      }
+                    >
+                      Выпустить токен
                     </Btn>{" "}
                     <Btn kind="ghost" small onClick={() => run(() => api(`/api/v1/admin/principals/${a.id}`, { method: "PATCH", body: { active: !a.active } }))}>
                       {a.active ? "Отключить" : "Включить"}
@@ -490,23 +565,41 @@ function Agents() {
         </table>
       </div>
       {editable && (
-        <div className="row gap-s wrap add-row">
-          <input placeholder="имя агента, напр. support-bot" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-          <input placeholder="описание" value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} />
-          <Btn
-            disabled={!form.name.trim()}
-            onClick={() =>
-              run(async () => {
-                const r = await api("/api/v1/admin/principals", {
-                  body: { name: form.name.trim(), kind: "agent", display_name: form.display_name || null, issue_key: true },
-                });
-                setNewKey(r.api_key);
-                setForm({ name: "", display_name: "" });
-              })
-            }
-          >
-            Добавить агента и выпустить ключ
-          </Btn>
+        <div className="stack gap-s add-row">
+          <div className="row gap-s wrap">
+            <input placeholder="имя агента, напр. support-bot" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+            <input placeholder="описание" value={form.display_name} onChange={(e) => setForm({ ...form, display_name: e.target.value })} />
+          </div>
+          <div className="row gap-s wrap small">
+            <span className="muted">роли токена:</span>
+            {accessRoles.map((r) => (
+              <label key={r.name} className="check small" title={r.description || ""}>
+                <input
+                  type="checkbox"
+                  checked={form.roles.includes(r.name)}
+                  onChange={(e) => setForm({ ...form, roles: e.target.checked ? [...form.roles, r.name] : form.roles.filter((x) => x !== r.name) })}
+                />{" "}
+                {r.name}
+              </label>
+            ))}
+            {accessRoles.length === 0 && <span className="muted">ролей доступа нет — создайте во вкладке «Доступ к знаниям»</span>}
+          </div>
+          <div>
+            <Btn
+              disabled={!form.name.trim()}
+              onClick={() =>
+                run(async () => {
+                  const r = await api("/api/v1/admin/principals", {
+                    body: { name: form.name.trim(), kind: "agent", display_name: form.display_name || null, issue_key: true, key_roles: form.roles },
+                  });
+                  setNewKey({ key: r.api_key, agent: r.name, roles: form.roles });
+                  setForm({ name: "", display_name: "", roles: [] });
+                })
+              }
+            >
+              Добавить агента и выпустить токен
+            </Btn>
+          </div>
         </div>
       )}
     </Card>
@@ -519,28 +612,30 @@ function AccessCheck() {
   const { key } = useSettings();
   const api = useApi();
   const ps = useLoad<any[]>(() => api("/api/v1/admin/principals"), [key]);
-  const [user, setUser] = useState("");
-  const [action, setAction] = useState("read");
+  const [q, setQ] = useState({ user: "", key_id: "", action: "read" });
   const [res, setRes] = useState<any>(null);
   const [error, setError] = useState<any>(null);
 
-  const check = async (name: string, act = action) => {
-    setUser(name);
+  const check = async (next: typeof q) => {
+    setQ(next);
     setRes(null);
     setError(null);
-    if (!name) return;
+    if (!next.user && !next.key_id) return;
     try {
-      setRes(await api("/api/v1/admin/acl/check", { body: { user: name, action: act } }));
+      setRes(await api("/api/v1/admin/acl/check", { body: { user: next.user || null, key_id: next.key_id || null, action: next.action } }));
     } catch (e) {
       setError(e);
     }
   };
+  const tokens = (ps.data || [])
+    .filter((p) => p.kind === "agent")
+    .flatMap((p) => p.keys.filter((k: any) => !k.revoked).map((k: any) => ({ ...k, agent: p.name })));
 
   return (
-    <Card title="Симулятор: что увидит пользователь (и любой агент от его имени)">
+    <Card title="Симулятор: что увидит пользователь, токен агента или агент от имени пользователя">
       <div className="row gap-s wrap">
-        <select value={user} onChange={(e) => check(e.target.value)} aria-label="Пользователь">
-          <option value="">— выберите пользователя —</option>
+        <select value={q.user} onChange={(e) => check({ ...q, user: e.target.value })} aria-label="Пользователь">
+          <option value="">— без пользователя —</option>
           {(ps.data || [])
             .filter((p) => p.kind === "user")
             .map((p) => (
@@ -549,14 +644,15 @@ function AccessCheck() {
               </option>
             ))}
         </select>
-        <select
-          value={action}
-          onChange={(e) => {
-            setAction(e.target.value);
-            if (user) check(user, e.target.value);
-          }}
-          aria-label="Действие"
-        >
+        <select value={q.key_id} onChange={(e) => check({ ...q, key_id: e.target.value })} aria-label="Токен агента">
+          <option value="">— без токена агента —</option>
+          {tokens.map((k: any) => (
+            <option key={k.id} value={k.id}>
+              {k.agent} · {k.prefix}… · {k.roles.join(", ") || "без ролей"}
+            </option>
+          ))}
+        </select>
+        <select value={q.action} onChange={(e) => check({ ...q, action: e.target.value })} aria-label="Действие">
           <option value="read">чтение</option>
           <option value="search">поиск</option>
         </select>

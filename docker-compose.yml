@@ -7,8 +7,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-raghub}
     volumes:
       - pgdata17:/var/lib/postgresql/data
-    ports:
-      - "127.0.0.1:5432:5432"
+    # порт наружу не публикуется: API ходит к БД по сети compose (db:5432), а 5432 на хосте часто занят
+    # локальным PostgreSQL. Доступ к БД: docker compose exec db psql -U raghub raghub
     security_opt: ["no-new-privileges:true"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-raghub} -d ${POSTGRES_DB:-raghub}"]
@@ -29,7 +29,6 @@ services:
       - "8000:8000"
     volumes:
       - ./demo_data:/app/demo_data:ro
-      - ./certs:/app/certs:ro
       - models:/app/models   # multilingual-e5-small скачивается один раз (~120 МБ), дальше — офлайн
     security_opt: ["no-new-privileges:true"]
     healthcheck:

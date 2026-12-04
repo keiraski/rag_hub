@@ -19,7 +19,7 @@ SYSTEM_ROLES = {
     "platform_admin": ("Администратор платформы: источники, пользователи, агенты и API-ключи, ACL и флаги на все "
                        "документы, системный статус и KPI. Содержимое — только через отдельную роль чтения.",
                        ["manage_sources", "manage_users", "manage_acl", "manage_flags", "upload_documents",
-                        "view_catalog", "view_metrics"]),
+                        "view_catalog", "view_metrics", "manage_platform"]),
     "security_officer": ("ИБ-специалист: глобальные DLP-правила, аудит, Светофор 🟢🟠🔴, заявки на флаги, блокировка "
                          "документа, Denied Demand. Не читает и не меняет содержимое знаний.",
                          ["manage_masking", "view_audit", "view_security", "view_denied_demand", "view_metrics",
@@ -32,6 +32,8 @@ OBSOLETE_SYSTEM_ROLES = ("agent",)  # агент — не роль: он нас�
 
 # демо-ключи: только для локального демо с синтетическими данными
 DEMO_KEYS = {"assistant-bot": "rh_demo_assistant", "secops": "rh_demo_secops", "owner": "rh_demo_owner"}
+# токен агента со своей ролью доступа (задаётся администратором на токене): MCP-подключение без X-User-ID
+DEMO_TOKEN_AGENTS = {"support-bot": ("rh_demo_support", "Токен бота поддержки", ["employee"])}
 DEMO_USERS = ("ivan.petrov", "maria.ivanova", "guest", "secops", "owner")
 
 
@@ -102,7 +104,8 @@ def seed_demo(db: Session, background: bool = True) -> None:
     engineer = _role(db, "engineer", "Инженер: все источники, кроме явно запрещённых документов", [], system=False)
 
     pw = s.demo_password
-    bot = _principal(db, "assistant-bot", "agent", "Демо-ассистент (агент, права — от пользователя)", [])
+    bot = _principal(db, "assistant-bot", "agent", "Демо-ассистент (без ролей на токене: права — от пользователя)", [])
+    support = _principal(db, "support-bot", "agent", "Агент поддержки (роль employee на токене)", [])
     _principal(db, "ivan.petrov", "user", "Иван Петров (поддержка)", [sys_roles["user"], employee], pw)
     _principal(db, "maria.ivanova", "user", "Мария Иванова (разработка)", [sys_roles["user"], engineer], pw)
     _principal(db, "guest", "user", "Гость без прав доступа", [sys_roles["user"]], pw)
@@ -131,6 +134,10 @@ def seed_demo(db: Session, background: bool = True) -> None:
     db.commit()
     for p in (bot, secops, owner):
         _ensure_key(db, p, DEMO_KEYS[p.name])
+    raw, label, role_names = DEMO_TOKEN_AGENTS["support-bot"]
+    if not db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_key(raw))):
+        roles = {"employee": employee, "engineer": engineer}
+        issue_api_key(db, support, raw, label=label, role_ids=[roles[n].id for n in role_names])
 
     for x in (wiki, eng, gh) if s.demo_sync_github else (wiki, eng):
         try:

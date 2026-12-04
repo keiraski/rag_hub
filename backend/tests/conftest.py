@@ -13,7 +13,7 @@ os.environ.update({
     "DEMO_DATA_DIR": str(ROOT / "demo_data"),
     "HUB_SECRET": "test-secret",
     "BOOTSTRAP_ADMIN_KEY": "rh_admin_test",
-    "GIGACHAT_AUTH_KEY": "",
+    "ANTHROPIC_API_KEY": "",
     "GITHUB_TOKEN": "",
     "NOTION_TOKEN": "",
     "SCHEDULER_ENABLED": "false",

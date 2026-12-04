@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..audit import log_event
@@ -31,7 +31,7 @@ from .schemas import AlertPatch, FlagRequestIn, FlagRequestPatch
 
 router = APIRouter(prefix="/api/v1/admin", tags=["security & monitoring"])
 
-STAGES = ("auth", "rbac", "embed", "bm25", "vector", "graph", "rerank", "dlp", "llm", "total")
+STAGES = ("auth", "rbac", "embed", "bm25", "vector", "graph", "rerank", "cross_encoder", "dlp", "llm", "total")
 
 
 def _404(what: str):
@@ -310,19 +310,51 @@ def _event_dict(e: AuditEvent) -> dict:
         "source_id", "document_id", "decision", "reason", "rule", "status", "latency_ms", "tokens", "data")}
 
 
-@router.get("/audit")
+# главное событие группы: итог запроса важнее промежуточных шагов
+_MAIN_ORDER = ("api_request", "generation", "retrieval", "policy_decision")
+
+
+def _group_dict(key: str, events: list[AuditEvent]) -> dict:
+    events = sorted(events, key=lambda e: e.id)
+    main = next((e for t in _MAIN_ORDER for e in events if e.event_type == t), events[-1])
+    denies = [e for e in events if e.event_type == "policy_decision" and e.decision == "deny"]
+    return {"key": key, "request_id": main.request_id, "ts": events[0].ts, "main": _event_dict(main),
+            "decision": "deny" if denies else next((e.decision for e in events if e.decision), None),
+            "deny_reason": denies[0].reason if denies else None,
+            "agent": next((e.agent for e in events if e.agent), None),
+            "user": next((e.user for e in events if e.user), None),
+            "events": [_event_dict(e) for e in events]}
+
+
+@router.get("/audit", summary="Журнал аудита; grouped=true — по запросам (все события запроса в одной записи)")
 def audit(event_type: str | None = None, agent: str | None = None, user: str | None = None,
-          decision: str | None = None, request_id: str | None = None,
+          decision: str | None = None, request_id: str | None = None, grouped: bool = False,
           limit: int = Query(100, le=1000), offset: int = 0,
           ctx: RequestContext = Depends(require("view_audit")), db: Session = Depends(get_db)):
-    stmt = select(AuditEvent)
-    for col, val in ((AuditEvent.event_type, event_type), (AuditEvent.agent, agent), (AuditEvent.user, user),
-                     (AuditEvent.decision, decision), (AuditEvent.request_id, request_id)):
-        if val:
-            stmt = stmt.where(col == val)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = db.scalars(stmt.order_by(AuditEvent.id.desc()).limit(limit).offset(offset)).all()
-    return {"total": total, "items": [_event_dict(e) for e in rows]}
+    conds = [col == val for col, val in ((AuditEvent.event_type, event_type), (AuditEvent.agent, agent),
+                                         (AuditEvent.user, user), (AuditEvent.decision, decision),
+                                         (AuditEvent.request_id, request_id)) if val]
+    if not grouped:
+        stmt = select(AuditEvent).where(*conds)
+        total = db.scalar(select(func.count()).select_from(stmt.subquery()))
+        rows = db.scalars(stmt.order_by(AuditEvent.id.desc()).limit(limit).offset(offset)).all()
+        return {"total": total, "items": [_event_dict(e) for e in rows]}
+
+    # группа = request_id; событие без запроса (вход в консоль, синк) — группа из одного события.
+    # Фильтры отбирают группы, в которых есть подходящее событие; в группе показываются все её события.
+    key = func.coalesce(AuditEvent.request_id, "#" + cast(AuditEvent.id, String))
+    groups = select(key.label("k"), func.max(AuditEvent.id).label("last")).where(*conds).group_by(key)
+    total = db.scalar(select(func.count()).select_from(groups.subquery()))
+    page = db.execute(groups.order_by(func.max(AuditEvent.id).desc()).limit(limit).offset(offset)).all()
+    keys = [k for k, _ in page]
+    rids = [k for k in keys if not k.startswith("#")]
+    ids = [int(k[1:]) for k in keys if k.startswith("#")]
+    found: dict[str, list[AuditEvent]] = defaultdict(list)
+    if keys:
+        for e in db.scalars(select(AuditEvent).where(or_(AuditEvent.request_id.in_(rids or ["-"]),
+                                                         AuditEvent.id.in_(ids or [-1])))):
+            found[e.request_id or f"#{e.id}"].append(e)
+    return {"total": total, "items": [_group_dict(k, found[k]) for k in keys if found.get(k)]}
 
 
 @router.get("/monitoring/stream", summary="Live Audit Feed (Server-Sent Events): запросы, решения и инциденты")

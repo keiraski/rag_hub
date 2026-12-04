@@ -1,4 +1,4 @@
-"""Контур для ИИ-агентов: retrieve (Tri-Hybrid подборка с цитатами), answer (демо-ответ GigaChat), документ,
+"""Контур для ИИ-агентов: retrieve (Tri-Hybrid подборка с цитатами), answer (ответ Claude с цитатами), документ,
 граф сущностей, источники, обратная связь. Все права — пользователя (агент своих прав не имеет); всё, что
 уходит наружу, проходит DLP на лету; каждый запрос пишет спаны этапов, usage и решения политики."""
 from __future__ import annotations
@@ -151,7 +151,18 @@ def me(ctx: RequestContext = Depends(get_context), db: Session = Depends(get_db)
     return {"principal": ctx.principal_name, "kind": ctx.principal.kind, "agent": ctx.agent, "user": ctx.user,
             "display_name": ctx.principal.display_name, "persona": persona, "persona_label": label,
             "roles": ctx.perms.roles, "admin_actions": sorted(ctx.perms.admin_actions),
+            "token": ({"prefix": ctx.api_key.prefix, "label": ctx.api_key.label, "roles": ctx.token_roles}
+                      if ctx.api_key is not None and ctx.principal.kind == "agent" else None),
+            "access_mode": _access_mode(ctx),
             "content_isolated": ctx.perms.admin_isolated, "sources": sources}
+
+
+def _access_mode(ctx: RequestContext) -> str:
+    if ctx.principal.kind != "agent":
+        return "user"
+    if ctx.user:
+        return "user∩token" if ctx.token_roles else "on_behalf_of_user"
+    return "token_roles" if ctx.token_roles else "no_access"
 
 
 def _visible_sources(db: Session, ctx: RequestContext) -> list[dict]:
@@ -208,7 +219,7 @@ def search(body: RetrieveRequest, ctx: RequestContext = Depends(get_context), db
 
 
 @router.post("/answer", response_model=AnswerResponse,
-             summary="Демо-ответ GigaChat по подборке (опционально; основной контракт — /retrieve)")
+             summary="Ответ Claude по подборке (опционально; основной контракт — /retrieve)")
 def answer(body: AnswerRequest, ctx: RequestContext = Depends(get_context), db: Session = Depends(get_db)):
     req = RetrieveRequest(query=body.question, top_k=body.top_k, source_ids=body.source_ids, use_graph=body.use_graph)
     dlp, q, outcome, policy = _retrieve(db, ctx, req, "answer")

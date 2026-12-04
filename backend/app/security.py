@@ -22,9 +22,11 @@ def generate_key() -> str:
     return "rh_" + secrets.token_urlsafe(24)
 
 
-def issue_api_key(db: Session, principal: Principal, raw: str | None = None) -> str:
+def issue_api_key(db: Session, principal: Principal, raw: str | None = None, label: str | None = None,
+                  role_ids: list[str] | None = None) -> str:
     raw = raw or generate_key()
-    db.add(ApiKey(principal_id=principal.id, key_hash=hash_key(raw), prefix=raw[:8]))
+    db.add(ApiKey(principal_id=principal.id, key_hash=hash_key(raw), prefix=raw[:8], label=label,
+                  role_ids=list(role_ids or [])))
     db.commit()
     return raw
 

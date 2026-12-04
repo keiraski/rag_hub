@@ -7,6 +7,11 @@
 |---|---|---|
 | `wiki/` | «Wiki компании» (замена Confluence/Notion для офлайн-демо) | allow: `employee`, `engineer` |
 | `engineering/` | «Инженерная документация» | allow: `engineer` |
+| `files/` | не синхронизируется: PDF и DOCX для загрузки в «Загруженные файлы» (`make demo` или мастер в консоли) | allow: `employee`, `engineer` |
+
+`files/regulation-remote-work.pdf` (3 страницы, таблица компенсаций, телефон и e-mail поддержки) и
+`files/contract-approval.docx` (таблица сроков, ИНН и тестовая карта) собираются скриптом
+`scripts/make_demo_files.py`.
 
 Владелец всех демо-документов — `owner`. YAML-шапка документа задаёт метаданные, флаги чувствительности и
 импорт прав (применяется при первом появлении документа):

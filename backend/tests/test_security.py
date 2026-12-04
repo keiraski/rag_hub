@@ -227,7 +227,7 @@ def test_bm25_graph_fallback(client, monkeypatch):
 
 
 def test_llm_failure_is_not_500(client, monkeypatch):
-    """Сбой GigaChat (сеть, TLS, OAuth) или его конфигурации → ответ из фрагментов со статусом llm_error, не 500."""
+    """Сбой LLM (сеть, ключ, лимит) или её конфигурации → ответ из фрагментов со статусом llm_error, не 500."""
     import httpx
 
     import app.rag.answer as answer
@@ -236,13 +236,13 @@ def test_llm_failure_is_not_500(client, monkeypatch):
         def chat(self, *a, **kw):
             raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED]")
 
-    monkeypatch.setattr(answer, "get_llm", lambda: Broken())
+    monkeypatch.setattr(answer, "get_llm", lambda *_: Broken())
     q = {"question": "За сколько дней подавать заявку на отпуск?"}
     r = client.post("/api/v1/answer", json=q, headers=agent("ivan.petrov"))
     assert r.status_code == 200 and r.json()["status"] == "llm_error" and r.json()["citations"]
     assert r.json()["model"] == "extractive-fallback"
 
-    def boom():
+    def boom(*_):
         raise FileNotFoundError("ca bundle")
 
     monkeypatch.setattr(answer, "get_llm", boom)

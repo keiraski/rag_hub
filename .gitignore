@@ -29,3 +29,6 @@ Thumbs.db
 .claude/
 *.tsbuildinfo
 backend/models/
+
+# скриншоты и запись проверки дизайна (локально)
+design-review/

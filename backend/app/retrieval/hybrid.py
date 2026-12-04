@@ -7,6 +7,7 @@ SQLite (разработка/тесты): Okapi BM25 и косинус в Python
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -21,9 +22,11 @@ from ..llm.embeddings import EmbeddingUnavailable, embedder_for_model
 from ..models import Chunk, Document, Source
 from . import graph
 from .bm25 import BM25
+from .rerank import get_reranker
 from .text import STOP, tokenize, words
 
 CHANNELS = ("bm25", "vector", "graph")
+log = logging.getLogger("raghub.retrieval")
 
 
 @dataclass
@@ -46,6 +49,7 @@ class SearchHit:
     channels: list[str] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
     content_hash: str = ""
+    rerank_score: float | None = None  # логит кросс-энкодера (None — реранкер не применялся)
 
     @property
     def heading(self) -> str:
@@ -61,12 +65,15 @@ class SearchOutcome:
     fallback_reason: str | None = None
     denied_documents: list[dict] = field(default_factory=list)  # Denied Demand — только в журнал, не наружу
     seeds: int = 0
+    reranked: bool = False
+    below_threshold: int = 0  # кандидатов отсеяно порогом релевантности кросс-энкодера
 
     def summary(self) -> dict:
         return {
             "strategy": self.strategy, "candidates": self.candidates, "spans_ms": self.spans_ms,
             "fallback_reason": self.fallback_reason, "graph_seeds": self.seeds,
             "denied_documents": len(self.denied_documents),
+            "reranked": self.reranked, "below_threshold": self.below_threshold,
             "results": [{"chunk_id": h.chunk_id, "document_id": h.document_id, "source_id": h.source_id,
                          "score": round(h.score, 4), "ranks": h.ranks, "channels": h.channels} for h in self.hits],
         }
@@ -258,13 +265,49 @@ def tri_hybrid_search(db: Session, query: str, allowed_docs: list[str], top_k: i
         scored.append((cid, 0.7 * rrf / max_rrf + 0.3 * coverage + title_boost + fresh_boost, coverage))
     scored.sort(key=lambda x: -x[1])
 
-    hits: list[SearchHit] = []
+    # кандидаты без дублей по содержимому
+    candidates: list[tuple[str, float]] = []
     seen_hash: set[str] = set()
     for cid, score, _ in scored:
+        h = meta[cid][0].content_hash
+        if h not in seen_hash:
+            seen_hash.add(h)
+            candidates.append((cid, score))
+    spans["rerank"] = round((time.perf_counter() - t) * 1000, 1)
+
+    # кросс-энкодер: порог «по теме / мимо» и итоговый порядок (только основной режим hybrid)
+    rerank_scores: dict[str, float] = {}
+    reranked, below = False, 0
+    reranker = get_reranker() if mode == "hybrid" and candidates else None
+    if reranker is not None:
+        t = time.perf_counter()
+        pool_c = candidates[: s.rerank_candidates]
+        try:
+            # кросс-энкодер видит только очищенный текст (search_text): исходные значения ПДн в модель не идут
+            logits = reranker.score(query, [f"{meta[cid][1].title}. {meta[cid][0].section_path}\n"
+                                            f"{meta[cid][0].search_text}" for cid, _ in pool_c])
+        except Exception as exc:  # сбой модели не должен ронять поиск
+            log.warning("кросс-энкодер недоступен: %s", exc)
+            logits = None
+        if logits is not None:
+            reranked = True
+            rerank_scores = {cid: lg for (cid, _), lg in zip(pool_c, logits, strict=True)}
+            # порядок решает кросс-энкодер (логит), гибрид — небольшая добавка (до rerank_hybrid_bonus единиц
+            # логита), чтобы различать почти равные. Релевантность 0..1: 0.5 — на пороге, ~1 — уверенно по теме
+            bonus = s.rerank_hybrid_bonus
+            kept = []
+            for cid, score in pool_c:
+                if rerank_scores[cid] < s.rerank_min_score:
+                    continue
+                key = rerank_scores[cid] + bonus * min(1.0, score)
+                kept.append((cid, 1 / (1 + math.exp(-(key - s.rerank_min_score) / 2)), key))
+            below = len(pool_c) - len(kept)
+            candidates = [(cid, rel) for cid, rel, _ in sorted(kept, key=lambda x: -x[2])]
+        spans["cross_encoder"] = round((time.perf_counter() - t) * 1000, 1)
+
+    hits: list[SearchHit] = []
+    for cid, score in candidates:
         c, d, src = meta[cid]
-        if c.content_hash in seen_hash:
-            continue
-        seen_hash.add(c.content_hash)
         hits.append(SearchHit(
             chunk_id=cid, document_id=d.id, source_id=src.id, source_name=src.name, title=d.title, url=d.url,
             section_path=c.section_path or "", page_number=c.page_number, version=d.current_version, text=c.text,
@@ -272,13 +315,15 @@ def tri_hybrid_search(db: Session, query: str, allowed_docs: list[str], top_k: i
             vector_similarity=None if cid not in vec else round(vec[cid], 4), graph_depth=depth.get(cid),
             ranks={ch: ranks[ch][cid] for ch in CHANNELS if cid in ranks[ch]},
             channels=[ch for ch in CHANNELS if cid in ranks[ch]], flags=list(d.sensitivity_flags or []),
-            content_hash=c.content_hash))
+            content_hash=c.content_hash,
+            rerank_score=round(rerank_scores[cid], 3) if cid in rerank_scores else None))
         if len(hits) >= top_k:
             break
-    spans["rerank"] = round((time.perf_counter() - t) * 1000, 1)
 
     if mode == "hybrid":
         strategy = ("tri_hybrid" if use_graph else "hybrid") if fallback_reason is None else "bm25_graph_fallback"
+        if reranked:
+            strategy += "+rerank"
     else:
         strategy = mode
 
@@ -289,7 +334,8 @@ def tri_hybrid_search(db: Session, query: str, allowed_docs: list[str], top_k: i
         spans["shadow"] = round((time.perf_counter() - t) * 1000, 1)
     spans["search_total"] = round((time.perf_counter() - t0) * 1000, 1)
     return SearchOutcome(hits=hits, strategy=strategy, candidates=len(py_rows) if py_rows else len(pool),
-                         spans_ms=spans, fallback_reason=fallback_reason, denied_documents=denied, seeds=seeds_n)
+                         spans_ms=spans, fallback_reason=fallback_reason, denied_documents=denied, seeds=seeds_n,
+                         reranked=reranked, below_threshold=below)
 
 
 def denied_demand(db: Session, query: str, allowed_docs: list[str], limit: int = 5) -> list[dict]:

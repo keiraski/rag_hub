@@ -1,5 +1,6 @@
 import { ReactNode, useState } from "react";
 import { ApiError, CLASS_LABEL } from "./api";
+import { Icon, IconName } from "./icons";
 
 export function Card(props: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
@@ -37,7 +38,7 @@ export function ClassBadge({ value }: { value: string }) {
 const STATUS: Record<string, [string, string]> = {
   ready: ["good", "готов"],
   done: ["good", "готово"],
-  indexed: ["good", "проиндексирован"],
+  indexed: ["good", "в индексе"],
   syncing: ["info", "синхронизация"],
   running: ["info", "выполняется"],
   queued: ["info", "в очереди"],
@@ -91,28 +92,55 @@ export function Btn(props: {
 export function ErrorBox({ error }: { error: any }) {
   if (!error) return null;
   const status = error instanceof ApiError ? error.status : 0;
-  const msg = error instanceof ApiError ? (typeof error.detail === "string" ? error.detail : JSON.stringify(error.detail)) : String(error.message || error);
+  const raw = error instanceof ApiError ? (typeof error.detail === "string" ? error.detail : JSON.stringify(error.detail)) : String(error.message || error);
+  // сетевой сбой браузера («Failed to fetch» / «NetworkError…») — понятным текстом
+  const msg = !status && /fetch|network/i.test(raw) ? "Нет связи с API" : raw;
   if (status === 403 || status === 401)
     return (
-      <div className="alert alert-deny">
-        <strong>{status === 401 ? "Не авторизовано" : "Доступ запрещён политикой"}</strong>
+      <div className="alert alert-deny" role="alert">
+        <strong>
+          <Icon name="lock" size={14} /> {status === 401 ? "Сессия не действительна" : "Доступ запрещён политикой"}
+        </strong>
         <span>{msg}</span>
-        <span className="muted">Переключите профиль консоли в правом верхнем углу.</span>
+        <span className="muted">
+          {status === 401
+            ? "Войдите снова — кнопка «Выйти» справа вверху."
+            : "Нужны права другой роли: войдите другим пользователем или запросите доступ у администратора платформы."}
+        </span>
       </div>
     );
   return (
-    <div className="alert alert-error">
-      <strong>Ошибка{status ? ` ${status}` : ""}</strong> <span>{msg}</span>
+    <div className="alert alert-error" role="alert">
+      <strong>
+        <Icon name="alert" size={14} /> Ошибка{status ? ` ${status}` : ""}
+      </strong>
+      <span>{msg}</span>
+      {!status && <span className="muted">API недоступен — проверьте, что стенд запущен, и обновите страницу.</span>}
     </div>
   );
 }
 
-export function Loading() {
-  return <div className="muted pad">Загрузка…</div>;
+/** Скелет строк той же высоты, что и данные: страница не прыгает, когда данные приходят. */
+export function Loading({ rows = 4 }: { rows?: number }) {
+  return (
+    <div className="skeleton" role="status" aria-label="Загрузка">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="skeleton-row" style={{ width: `${92 - ((i * 17) % 35)}%` }} />
+      ))}
+    </div>
+  );
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty">{children}</div>;
+export function Empty({ children, hint, icon = "inbox" }: { children: ReactNode; hint?: ReactNode; icon?: IconName }) {
+  return (
+    <div className="empty">
+      <span className="empty-icon">
+        <Icon name={icon} size={26} />
+      </span>
+      <span>{children}</span>
+      {hint && <span className="empty-hint">{hint}</span>}
+    </div>
+  );
 }
 
 export function Modal(props: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {

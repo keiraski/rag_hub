@@ -69,10 +69,20 @@ def _pdf_body_size(doc) -> float:
     return sizes[len(sizes) // 2] if sizes else 10.0
 
 
-def _pdf_page_markdown(page, body: float) -> str:
-    """Текст страницы (PyMuPDF) с восстановлением заголовков по размеру/жирности шрифта."""
-    out: list[str] = []
+def _inside(bbox, boxes) -> bool:
+    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    return any(b[0] - 1 <= cx <= b[2] + 1 and b[1] - 1 <= cy <= b[3] + 1 for b in boxes)
+
+
+def _pdf_page_markdown(page, body: float, tables=()) -> str:
+    """Текст страницы (PyMuPDF) с восстановлением заголовков по размеру/жирности шрифта; таблицы — Markdown
+    на своём месте в порядке чтения (текст внутри таблиц не дублируется абзацами)."""
+    boxes = [t.bbox for t in tables]
+    items: list[tuple[float, str]] = []
     for block in page.get_text("dict").get("blocks", []):
+        if boxes and _inside(block.get("bbox", (0, 0, 0, 0)), boxes):
+            continue
+        out: list[str] = []
         para: list[str] = []
         for line in block.get("lines", []):
             spans = [sp for sp in line.get("spans", []) if sp.get("text", "").strip()]
@@ -97,51 +107,32 @@ def _pdf_page_markdown(page, body: float) -> str:
                 para.append(text)
         if para:
             out.append(" ".join(para))
-    return "\n\n".join(out)
-
-
-def _pdfplumber_page(pdf, index: int) -> str:
-    """Страница с таблицами: текст вне таблиц + таблицы в Markdown (pdfplumber)."""
-    page = pdf.pages[index]
-    tables = page.find_tables()
-    boxes = [t.bbox for t in tables]
-
-    def outside(obj) -> bool:
-        x0, top = obj.get("x0", 0), obj.get("top", 0)
-        return not any(b[0] - 1 <= x0 <= b[2] + 1 and b[1] - 1 <= top <= b[3] + 1 for b in boxes)
-
-    text = (page.filter(outside).extract_text() or "").strip()
-    md = [_md_table([[c or "" for c in row] for row in t.extract()]) for t in tables]
-    return "\n\n".join(x for x in [text, *md] if x)
+        if out:
+            items.append((block.get("bbox", (0, 0, 0, 0))[1], "\n\n".join(out)))
+    for t in tables:
+        md = _md_table([[c or "" for c in row] for row in t.extract()])
+        if md:
+            items.append((t.bbox[1], md))
+    items.sort(key=lambda x: x[0])
+    return "\n\n".join(text for _, text in items)
 
 
 def pdf_to_text(data: bytes) -> str:
-    """PyMuPDF постранично (номера страниц сохраняются маркерами [[page:N]]); страницы с таблицами —
-    через pdfplumber, чтобы таблицы превратились в Markdown."""
+    """PyMuPDF постранично (номера страниц сохраняются маркерами [[page:N]]); таблицы находятся детектором
+    PyMuPDF и превращаются в Markdown на своём месте, заголовки страниц с таблицами сохраняются."""
     import pymupdf
 
     doc = pymupdf.open(stream=data, filetype="pdf")
     body = _pdf_body_size(doc)
-    plumber = None
     pages: list[str] = []
     try:
         for i, page in enumerate(doc):
             try:
-                has_tables = bool(page.find_tables().tables)
+                tables = list(page.find_tables().tables)
             except Exception:  # детектор таблиц не должен ронять разбор
-                has_tables = False
-            if has_tables:
-                if plumber is None:
-                    import pdfplumber
-
-                    plumber = pdfplumber.open(io.BytesIO(data))
-                content = _pdfplumber_page(plumber, i)
-            else:
-                content = _pdf_page_markdown(page, body)
-            pages.append(page_marker(i + 1) + "\n\n" + content.strip())
+                tables = []
+            pages.append(page_marker(i + 1) + "\n\n" + _pdf_page_markdown(page, body, tables).strip())
     finally:
-        if plumber is not None:
-            plumber.close()
         doc.close()
     return "\n\n".join(pages)
 
@@ -200,8 +191,17 @@ def html_to_text(content: bytes | str) -> str:
     return soup.get_text()
 
 
+_SPACES = re.compile(r"[\u00a0\u2007\u202f\u2009\u200a]")
+_HYPHENS = re.compile(r"[\u2010\u2011]")
+
+
 def clean(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace(" ", " ")
+    """Единый вид текста для индекса и DLP: неразрывные и узкие пробелы → пробел, «неразрывный» дефис и
+    мягкий перенос внутри слова → «-», мягкий перенос в конце строки (переносы слов в PDF) убирается.
+    Иначе regex-правила (телефон, e-mail, карта) не срабатывают на тексте из PDF/DOCX."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u200b", "")
+    text = text.replace("\u00ad\n", "").replace("\u00ad", "-")
+    text = _HYPHENS.sub("-", _SPACES.sub(" ", text))
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

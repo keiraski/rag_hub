@@ -1,3 +1,4 @@
+import type { IconName } from "./icons";
 import { useCallback, useEffect, useState } from "react";
 
 export class ApiError extends Error {
@@ -93,7 +94,7 @@ export function saveSession(s: Session | null) {
   else localStorage.removeItem(LS);
 }
 
-export const PERSONA_ICON: Record<string, string> = { admin: "🛠️", secops: "🛡️", owner: "📚", user: "👤", agent: "🤖" };
+export const PERSONA_ICON: Record<string, IconName> = { admin: "key", secops: "shield", owner: "book", user: "user", agent: "bot" };
 
 export const CLASSIFICATIONS = ["public", "internal", "confidential", "secret"];
 export const CLASS_LABEL: Record<string, string> = {

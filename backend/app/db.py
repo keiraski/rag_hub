@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 from collections.abc import Iterator
 
 from sqlalchemy import create_engine, text
@@ -66,18 +67,27 @@ def init_db() -> None:
 
 
 _hnsw_ready: set[str] = set()
+_hnsw_lock = threading.Lock()
 
 
 def ensure_vector_index(model: str, dim: int) -> None:
-    """HNSW по косинусу — частичный индекс на модель эмбеддингов (столбец без фиксированной размерности)."""
+    """HNSW по косинусу — частичный индекс на модель эмбеддингов (столбец без фиксированной размерности).
+
+    Синки источников идут параллельно, а CREATE INDEX IF NOT EXISTS в PostgreSQL не защищён от гонки
+    (второй вызов падает с UniqueViolation на pg_class), поэтому создание сериализуется: блокировка в процессе
+    и advisory-lock в БД (на случай нескольких процессов API)."""
     if not settings.is_postgres or model in _hnsw_ready:
         return
     import hashlib
 
     name = "ix_chunks_hnsw_" + hashlib.sha1(model.encode()).hexdigest()[:10]
-    with engine.begin() as conn:
-        conn.execute(text(
-            f"CREATE INDEX IF NOT EXISTS {name} ON chunks USING hnsw ((embedding::vector({int(dim)})) "
-            f"vector_cosine_ops) WHERE embedding_model = '{model.replace(chr(39), '')}'"
-        ))
-    _hnsw_ready.add(model)
+    with _hnsw_lock:
+        if model in _hnsw_ready:
+            return
+        with engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:name))"), {"name": name})
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS {name} ON chunks USING hnsw ((embedding::vector({int(dim)})) "
+                f"vector_cosine_ops) WHERE embedding_model = '{model.replace(chr(39), '')}'"
+            ))
+        _hnsw_ready.add(model)

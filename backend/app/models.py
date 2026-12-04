@@ -29,7 +29,7 @@ from .config import get_settings
 from .crypto import decrypt_json, encrypt_json
 from .db import Base
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 _PG = get_settings().is_postgres
 
 
@@ -257,6 +257,9 @@ class ApiKey(Base):
     principal_id: Mapped[str] = mapped_column(ForeignKey("principals.id", ondelete="CASCADE"))
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     prefix: Mapped[str] = mapped_column(String(16))
+    label: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # роли доступа, выданные администратором именно этому токену агента (скоуп токена)
+    role_ids: Mapped[list] = mapped_column(JSON, default=list)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
@@ -393,3 +396,14 @@ class SecurityAlert(Base):
     status: Mapped[str] = mapped_column(String(16), default="open")  # open|flag_requested|resolved|dismissed
     dedup_key: Mapped[str | None] = mapped_column(String(256), index=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, index=True)
+
+
+# ---------- Настройки платформы (из консоли администратора) ----------
+
+class SystemSetting(Base):
+    """Ключ → JSON, зашифрованный AES-GCM (например, LLM-провайдер и его ключ)."""
+    __tablename__ = "system_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)

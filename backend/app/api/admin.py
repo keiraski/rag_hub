@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
@@ -14,6 +16,7 @@ from ..audit import log_event
 from ..db import get_db
 from ..ingestion.connectors import CONNECTOR_TYPES, RawDocument
 from ..ingestion.pipeline import ingest_document, soft_delete, start_sync
+from ..ingestion.remote import Item, RemoteError, expand, fetch
 from ..lifecycle import purge_expired
 from ..masking.engine import RuleSpec, try_rule
 from ..masking.presets import FLAG_LABELS
@@ -39,7 +42,8 @@ from ..models import (
     principal_roles,
 )
 from ..policy import CONTENT_ISOLATED_ROLES, RESOURCE_ACTIONS, on_behalf
-from ..policy.service import load_permissions
+from ..policy import Permissions
+from ..policy.service import load_permissions, load_token_permissions
 from ..security import hash_password, issue_api_key
 from .auth import persona_of
 from .deps import RequestContext, get_context, require
@@ -49,6 +53,9 @@ from .schemas import (
     AclRuleIn,
     DocRuleIn,
     FlagsPatch,
+    ImportUrlIn,
+    KeyIn,
+    KeyPatch,
     PreviewIn,
     PrincipalIn,
     PrincipalPatch,
@@ -188,31 +195,79 @@ async def upload_files(source_id: str, files: list[UploadFile] = File(...),
                        flags: str = Form("", description="Флаги через запятую: PII_EMAIL,FIN_CARD"),
                        ctx: RequestContext = Depends(require("manage_sources", "upload_documents")),
                        db: Session = Depends(get_db)):
+    s = _files_source(db, source_id)
+    flag_list = _flags(flags.split(","))
+    batches: list[tuple[str, list[Item] | str]] = []
+    for f in files:
+        name = f.filename or "upload"
+        data = await f.read(MAX_UPLOAD + 1)
+        if len(data) > MAX_UPLOAD:
+            batches.append((name, f"файл больше {MAX_UPLOAD // 1024 // 1024} МБ"))
+            continue
+        try:
+            batches.append((name, expand(name, data, f.content_type, origin=f"upload://{s.name}/{name}")))
+        except RemoteError as exc:
+            batches.append((name, str(exc)))
+    return _ingest_batches(db, s, ctx, batches, flag_list, action="upload")
+
+
+MAX_UPLOAD = 100 * 1024 * 1024  # один файл или ZIP-архив за запрос; документ в архиве — до 20 МБ
+
+
+def _files_source(db: Session, source_id: str) -> Source:
     s = db.get(Source, source_id) or _404("источник")
     if s.type != "files":
-        raise HTTPException(400, detail="загрузка файлов доступна только для источника типа files")
-    flag_list = sorted({f.strip().upper() for f in flags.split(",") if f.strip()})
+        raise HTTPException(400, detail="загрузка документов доступна только для источника типа files")
+    return s
+
+
+def _flags(values: list[str]) -> list[str]:
+    return sorted({f.strip().upper() for f in values if f and f.strip()})
+
+
+def _ingest_batches(db: Session, s: Source, ctx: RequestContext, batches: list[tuple[str, list[Item] | str]],
+                    flag_list: list[str], action: str) -> list[dict]:
+    """batches: (что загружали — файл или ссылка, документы | текст ошибки). Один ответ на каждый документ."""
     dlp = Dlp(db)
-    results = []
-    for f in files:
-        data = await f.read()
-        if len(data) > 20 * 1024 * 1024:
-            results.append({"file": f.filename, "status": "error", "error": "файл больше 20 МБ"})
+    results: list[dict] = []
+    for label, items in batches:
+        if isinstance(items, str):
+            results.append({"file": label, "source": label, "status": "error", "error": items})
             continue
-        name = f.filename or "upload"
-        raw = RawDocument(external_id=f"upload:{name}", title=name.rsplit(".", 1)[0], content=data, filename=name,
-                          mime=f.content_type, url=f"upload://{s.name}/{name}", updated_at=datetime.now(UTC),
-                          metadata={"origin": "upload", "uploaded_by": ctx.principal_name})
-        st = ingest_document(db, s, raw, dlp, owner_id=ctx.principal.id, flags=flag_list)
-        doc = db.scalar(select(Document).where(Document.source_id == s.id, Document.external_id == raw.external_id))
-        results.append({"file": name, "status": st, "document_id": doc.id if doc else None,
-                        "error": doc.error if doc and st == "error" else None})
+        for it in items:
+            title = PurePosixPath(it.name).stem or it.name
+            url = it.url if action == "import_url" else f"upload://{s.name}/{it.name}"
+            raw = RawDocument(external_id=it.external_id, title=title, content=it.data, filename=it.name,
+                              mime=it.mime, url=url, updated_at=datetime.now(UTC),
+                              metadata={**it.meta, "uploaded_by": ctx.principal_name})
+            st = ingest_document(db, s, raw, dlp, owner_id=ctx.principal.id, flags=flag_list)
+            doc = db.scalar(select(Document).where(Document.source_id == s.id,
+                                                   Document.external_id == raw.external_id))
+            results.append({"file": it.name, "source": label, "status": st, "document_id": doc.id if doc else None,
+                            "error": doc.error if doc and st == "error" else None})
     s.status, s.last_sync_at = "ready", datetime.now(UTC)
     db.commit()
-    log_event(db, "sync", ctx, action="upload", source_id=s.id, status="done",
-              data={"files": [r["file"] for r in results], "statuses": [r["status"] for r in results],
-                    "flags": flag_list})
+    log_event(db, "sync", ctx, action=action, source_id=s.id, status="done",
+              data={"inputs": [b[0] for b in batches][:50], "files": [r["file"] for r in results][:200],
+                    "statuses": dict(Counter(r["status"] for r in results)), "flags": flag_list})
     return results
+
+
+@router.post("/sources/{source_id}/import-url",
+             summary="Документы по ссылке: Яндекс Диск, Google Диск/Документы, файл GitHub, прямая ссылка, ZIP")
+def import_urls(source_id: str, body: ImportUrlIn,
+                ctx: RequestContext = Depends(require("manage_sources", "upload_documents")),
+                db: Session = Depends(get_db)):
+    s = _files_source(db, source_id)
+    batches: list[tuple[str, list[Item] | str]] = []
+    for url in dict.fromkeys(u.strip() for u in body.urls if u.strip()):
+        try:
+            batches.append((url, fetch(url)))
+        except RemoteError as exc:
+            batches.append((url, str(exc)))
+        except httpx.HTTPError as exc:
+            batches.append((url, f"не удалось скачать: {type(exc).__name__}"))
+    return _ingest_batches(db, s, ctx, batches, _flags(body.flags), action="import_url")
 
 
 # ---------------- Каталог, карточка, корзина ----------------
@@ -456,13 +511,35 @@ def delete_role(role_id: str, ctx: RequestContext = Depends(require("manage_user
         raise HTTPException(400, detail="системную роль удалить нельзя")
     db.execute(delete(principal_roles).where(principal_roles.c.role_id == r.id))
     db.execute(delete(AclRule).where(AclRule.subject_type == "role", AclRule.subject_id == r.id))
+    for k in db.scalars(select(ApiKey)):
+        if r.id in (k.role_ids or []):
+            k.role_ids = [x for x in k.role_ids if x != r.id]
     db.delete(r)
     db.commit()
     return {"ok": True}
 
 
+def _token_role_ids(db: Session, p: Principal, names: list[str]) -> list[str]:
+    """Роли для токена: только агенту и только роли доступа (системные роли дают админ-права — нельзя)."""
+    if not names:
+        return []
+    if p.kind != "agent":
+        raise HTTPException(422, detail="роли на токене задаются только агентам; пользователю — роли в профиле")
+    roles = _roles_by_name(db, names)
+    bad = sorted(r.name for r in roles if r.is_system or r.name in CONTENT_ISOLATED_ROLES)
+    if bad:
+        raise HTTPException(422, detail=f"токену агента назначаются только роли доступа, не системные: {bad}")
+    return [r.id for r in roles]
+
+
+def _key_dict(k: ApiKey, role_names: dict[str, str]) -> dict:
+    return {"id": k.id, "prefix": k.prefix, "label": k.label, "revoked": k.revoked, "last_used_at": k.last_used_at,
+            "created_at": k.created_at, "roles": [role_names[r] for r in (k.role_ids or []) if r in role_names]}
+
+
 def _principal_dict(db: Session, p: Principal) -> dict:
-    keys = db.scalars(select(ApiKey).where(ApiKey.principal_id == p.id)).all()
+    keys = db.scalars(select(ApiKey).where(ApiKey.principal_id == p.id).order_by(ApiKey.created_at)).all()
+    role_names = dict(db.execute(select(Role.id, Role.name)).all())
     persona, label = persona_of([r.name for r in p.roles])
     return {"id": p.id, "name": p.name, "kind": p.kind, "display_name": p.display_name, "active": p.active,
             "roles": [r.name for r in p.roles],
@@ -470,8 +547,7 @@ def _principal_dict(db: Session, p: Principal) -> dict:
             "persona_label": label if p.kind == "user" else "Агент",
             "access_roles": [r.name for r in p.roles if not r.is_system],
             "has_password": bool(p.password_hash),
-            "keys": [{"id": k.id, "prefix": k.prefix, "revoked": k.revoked, "last_used_at": k.last_used_at}
-                     for k in keys]}
+            "keys": [_key_dict(k, role_names) for k in keys]}
 
 
 def _roles_by_name(db: Session, names: list[str]) -> list[Role]:
@@ -501,17 +577,20 @@ def create_principal(body: PrincipalIn, ctx: RequestContext = Depends(require("m
     if db.scalar(select(Principal).where(Principal.name == body.name)):
         raise HTTPException(409, detail="пользователь или агент с таким именем уже существует")
     if body.kind == "agent" and body.roles:
-        raise HTTPException(422, detail="агенту роли не назначаются: он получает права пользователя (X-User-ID)")
+        raise HTTPException(422, detail="роли агента задаются на его токене (key_roles), а не в профиле")
     p = Principal(name=body.name, kind=body.kind, display_name=body.display_name)
     p.roles = _roles_by_name(db, body.roles)
+    key_role_ids = _token_role_ids(db, p, body.key_roles)
     if body.password and body.kind == "user":
         p.password_hash = hash_password(body.password)
     db.add(p)
     db.commit()
-    out = _principal_dict(db, p)
     if body.issue_key:
-        out["api_key"] = issue_api_key(db, p)  # показывается один раз
-    return out
+        raw = issue_api_key(db, p, label=body.key_label, role_ids=key_role_ids)  # показывается один раз
+        log_event(db, "policy_change", ctx, action="key_issue", decision="allow",
+                  reason=f"токен {raw[:8]}… агента {p.name}: роли {body.key_roles or '—'}")
+        return {**_principal_dict(db, p), "api_key": raw}
+    return _principal_dict(db, p)
 
 
 @router.patch("/principals/{principal_id}")
@@ -520,7 +599,7 @@ def patch_principal(principal_id: str, body: PrincipalPatch, ctx: RequestContext
     p = db.get(Principal, principal_id) or _404("пользователь")
     if body.roles is not None:
         if p.kind == "agent" and body.roles:
-            raise HTTPException(422, detail="агенту роли не назначаются: он получает права пользователя")
+            raise HTTPException(422, detail="роли агента задаются на его токене: PATCH /api/v1/admin/keys/{id}")
         _guard_last_admin(db, p, removing="platform_admin" not in body.roles)
         p.roles = _roles_by_name(db, body.roles)
     if body.display_name is not None:
@@ -553,10 +632,32 @@ def delete_principal(principal_id: str, ctx: RequestContext = Depends(require("m
     return {"ok": True}
 
 
-@router.post("/principals/{principal_id}/keys", status_code=201)
-def new_key(principal_id: str, ctx: RequestContext = Depends(require("manage_users")), db: Session = Depends(get_db)):
+@router.post("/principals/{principal_id}/keys", status_code=201,
+             summary="Выпустить API-ключ (токен); агенту можно сразу задать роли доступа токена")
+def new_key(principal_id: str, body: KeyIn | None = None, ctx: RequestContext = Depends(require("manage_users")),
+            db: Session = Depends(get_db)):
     p = db.get(Principal, principal_id) or _404("принципал")
-    return {"api_key": issue_api_key(db, p), "note": "ключ показывается один раз"}
+    body = body or KeyIn()
+    raw = issue_api_key(db, p, label=body.label, role_ids=_token_role_ids(db, p, body.roles))
+    log_event(db, "policy_change", ctx, action="key_issue", decision="allow",
+              reason=f"токен {raw[:8]}… для {p.name}: роли {body.roles or '—'}")
+    return {"api_key": raw, "note": "ключ показывается один раз", "roles": body.roles, "label": body.label}
+
+
+@router.patch("/keys/{key_id}", summary="Роли доступа и подпись токена агента (применяются к следующему запросу)")
+def patch_key(key_id: str, body: KeyPatch, ctx: RequestContext = Depends(require("manage_users")),
+              db: Session = Depends(get_db)):
+    k = db.get(ApiKey, key_id) or _404("ключ")
+    p = db.get(Principal, k.principal_id) or _404("принципал")
+    if body.roles is not None:
+        before = sorted(_key_dict(k, dict(db.execute(select(Role.id, Role.name)).all()))["roles"])
+        k.role_ids = _token_role_ids(db, p, body.roles)
+        log_event(db, "policy_change", ctx, action="key_roles", decision="allow",
+                  reason=f"токен {k.prefix}… агента {p.name}: роли {before or '—'} → {sorted(body.roles) or '—'}")
+    if body.label is not None:
+        k.label = body.label or None
+    db.commit()
+    return _key_dict(k, dict(db.execute(select(Role.id, Role.name)).all()))
 
 
 @router.delete("/keys/{key_id}")
@@ -655,6 +756,11 @@ def acl_matrix(ctx: RequestContext = Depends(require("manage_acl", "view_securit
     for p in users:
         for role in p.roles:
             members.setdefault(role.id, []).append(p.name)
+    agent_names = dict(db.execute(select(Principal.id, Principal.name).where(Principal.kind == "agent")).all())
+    for k in db.scalars(select(ApiKey).where(ApiKey.revoked.is_(False))):
+        for rid in k.role_ids or []:
+            if k.principal_id in agent_names:
+                members.setdefault(rid, []).append(f"🤖 {agent_names[k.principal_id]} ({k.prefix}…)")
     subjects = []
     for role in db.scalars(select(Role).order_by(Role.is_system, Role.name)):
         if role.name in CONTENT_ISOLATED_ROLES:
@@ -691,11 +797,24 @@ def set_acl_cell(body: AclCellIn, ctx: RequestContext = Depends(require("manage_
     return {"ok": True, "effect": body.effect}
 
 
-@router.post("/acl/check", summary="Симулятор: что увидит пользователь (и любой агент от его имени)")
+@router.post("/acl/check", summary="Симулятор: что увидит пользователь, токен агента или агент от имени пользователя")
 def acl_check(body: AclCheckIn, ctx: RequestContext = Depends(require("manage_acl", "view_security")),
               db: Session = Depends(get_db)):
-    u = db.scalar(select(Principal).where(Principal.name == body.user, Principal.kind == "user")) or _404("пользователь")
-    perms = on_behalf("agent", load_permissions(db, u))
+    if not body.user and not body.key_id:
+        raise HTTPException(422, detail="укажите пользователя и/или токен агента")
+    token_perms, key = None, None
+    if body.key_id:
+        key = db.get(ApiKey, body.key_id) or _404("ключ")
+        agent_p = db.get(Principal, key.principal_id) or _404("агент")
+        token_perms = load_token_permissions(db, agent_p, key)  # None — у токена нет ролей
+    u = None
+    if body.user:
+        u = db.scalar(select(Principal).where(Principal.name == body.user, Principal.kind == "user")) \
+            or _404("пользователь")
+        perms = on_behalf("agent", load_permissions(db, u))
+        perms.scope = token_perms
+    else:  # токен без пользователя: только роли токена (без ролей — ничего, deny-by-default)
+        perms = token_perms or Permissions(principal=agent_p.name, roles=[])
     names = dict(db.execute(select(Source.id, Source.name)).all())
     docs = db.scalars(select(Document).where(Document.deleted_at.is_(None))).all()
     if body.document_id:
@@ -710,7 +829,8 @@ def acl_check(body: AclCheckIn, ctx: RequestContext = Depends(require("manage_ac
         out.append({"document_id": d.id, "title": d.title, "source": names.get(d.source_id),
                     "allowed": dec.allowed, "reason": dec.reason, "rule": dec.rule})
     out.sort(key=lambda x: (not x["allowed"], x["source"] or "", x["title"]))
-    return {"user": u.name, "roles": [r.name for r in u.roles], "action": body.action,
+    return {"user": u.name if u else None, "key_id": key.id if key else None,
+            "roles": [r.name for r in u.roles] if u else perms.roles, "action": body.action,
             "admin_isolated": perms.admin_isolated, "allowed": sum(1 for x in out if x["allowed"]),
             "denied": sum(1 for x in out if not x["allowed"]), "documents": out}
 

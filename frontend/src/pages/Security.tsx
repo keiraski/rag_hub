@@ -168,19 +168,19 @@ export default function SecurityPage() {
 
       <div className="traffic">
         <div className="light green">
-          <span>🟢 Обычные</span>
+          <span className="row gap-s"><span className="sig sig-ok" aria-hidden="true" /> Обычные</span>
           <b>{r.counts.green}</b>
           <span className="muted small">
             разрешённых запросов {r.green.allowed_requests} · маскирований по флагам {r.green.flagged_masking} · синков {r.green.syncs}
           </span>
         </div>
         <div className="light orange">
-          <span>🟠 Требуют внимания</span>
+          <span className="row gap-s"><span className="sig sig-warn" aria-hidden="true" /> Требуют внимания</span>
           <b>{r.counts.orange}</b>
           <span className="muted small">отказы, ПДн без флага, попытки админа, ослабление защиты</span>
         </div>
         <div className="light red">
-          <span>🔴 Угрозы</span>
+          <span className="row gap-s"><span className="sig sig-bad" aria-hidden="true" /> Угрозы</span>
           <b>{r.counts.red}</b>
           <span className="muted small">секреты без флага, серии отказов, prompt-injection</span>
         </div>
@@ -204,7 +204,7 @@ export default function SecurityPage() {
         }
       >
         {list.length === 0 ? (
-          <Empty>Инцидентов нет</Empty>
+          <Empty icon="shield" hint="Новые отказы, неразмеченные ПДн и попытки инъекций появятся здесь автоматически.">Инцидентов нет</Empty>
         ) : (
           <div className="matrix-wrap">
             <table className="table">
@@ -238,7 +238,9 @@ export default function SecurityPage() {
                     </td>
                     <td className="small nowrap">{fmtDate(a.created_at)}</td>
                     <td>
-                      <Badge kind={a.status === "open" ? "warning" : a.status === "resolved" ? "good" : "neutral"}>{a.status}</Badge>
+                      <Badge kind={a.status === "open" ? "warning" : a.status === "resolved" ? "good" : "neutral"}>
+                        {{ open: "открыт", resolved: "решён", dismissed: "закрыт" }[a.status as string] || a.status}
+                      </Badge>
                     </td>
                     <td className="nowrap">
                       {a.document_id && a.status === "open" && (
@@ -247,12 +249,12 @@ export default function SecurityPage() {
                         </Btn>
                       )}{" "}
                       {a.document_id && a.severity === "red" && (
-                        <Btn kind="ghost" small onClick={() => act(() => call(`/api/v1/admin/security/documents/${a.document_id}/block`, { key, method: "POST" }))}>
+                        <Btn kind="danger" small onClick={() => act(() => call(`/api/v1/admin/security/documents/${a.document_id}/block`, { key, method: "POST" }))}>
                           Блокировать документ
                         </Btn>
                       )}{" "}
                       {a.status !== "dismissed" && a.status !== "resolved" && (
-                        <Btn kind="ghost" small onClick={() => act(() => call(`/api/v1/admin/security/alerts/${a.id}`, { key, method: "PATCH", body: { status: "dismissed" } }))}>
+                        <Btn small onClick={() => act(() => call(`/api/v1/admin/security/alerts/${a.id}`, { key, method: "PATCH", body: { status: "dismissed" } }))}>
                           Закрыть
                         </Btn>
                       )}

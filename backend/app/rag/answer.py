@@ -9,7 +9,7 @@ import time
 from sqlalchemy.orm import Session
 
 from ..audit import log_event
-from ..llm.gigachat import GigaChatError
+from ..llm.base import LLMError
 from ..llm.provider import get_llm
 from ..masking.service import Dlp
 from ..retrieval.hybrid import SearchHit
@@ -37,7 +37,7 @@ def build_prompt(question: str, hits: list[SearchHit]) -> list[dict]:
 
 def extractive_answer(hits: list[SearchHit], error: str | None = None) -> str:
     head = (f"LLM недоступна ({error}) — наиболее релевантные фрагменты:" if error
-            else "LLM не подключена (LLM_PROVIDER=none или нет ключа) — наиболее релевантные фрагменты:")
+            else "LLM не подключена (настройте модель в консоли: «Модель (LLM)») — наиболее релевантные фрагменты:")
     lines = [head]
     for i, h in enumerate(hits[:3], 1):
         snippet = h.text.strip().replace("\n", " ")
@@ -51,7 +51,7 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
         return {"answer": NO_ANSWER, "status": "no_answer", "citations": [], "model": None, "usage": {}}
     t0 = time.perf_counter()
     try:
-        llm = get_llm()
+        llm = get_llm(db)
     except Exception as exc:  # ошибка конфигурации клиента — не роняем запрос
         log.exception("LLM client init failed")
         llm, init_error = None, str(exc)[:300]
@@ -66,9 +66,9 @@ def generate(db: Session, ctx, question_masked: str, hits: list[SearchHit], dlp:
         try:
             r = llm.chat(build_prompt(question_masked, hits))
             answer, model, usage = r["content"], r["model"], r.get("usage", {})
-        except Exception as exc:  # любой сбой LLM (OAuth, сеть, TLS, формат) → ответ из фрагментов, не 500
+        except Exception as exc:  # любой сбой LLM (ключ, сеть, лимит, формат) → ответ из фрагментов, не 500
             llm_error = str(exc)[:300]
-            if isinstance(exc, GigaChatError):
+            if isinstance(exc, LLMError):
                 log.warning("LLM error: %s", llm_error)
             else:
                 log.exception("LLM error (unexpected): %s", llm_error)

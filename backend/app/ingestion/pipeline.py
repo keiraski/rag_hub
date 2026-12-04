@@ -196,7 +196,10 @@ def ingest_document(db: Session, source: Source, raw: RawDocument, dlp: Dlp | No
         doc.indexed_at = datetime.now(UTC)
         db.commit()
         if vectors and model:
-            ensure_vector_index(model, len(vectors[0]))
+            try:
+                ensure_vector_index(model, len(vectors[0]))
+            except Exception as exc:  # индекс только ускоряет поиск; документ уже сохранён
+                log.warning("HNSW-индекс для %s не создан: %s", model, exc)
 
         # первичный DLP-скан исходного текста: страховочный контур рождает 🟠/🔴 для неразмеченных данных
         scan = dlp.scan(text, doc)

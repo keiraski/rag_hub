@@ -15,7 +15,7 @@ from ..audit import log_event
 from ..db import get_db
 from ..models import ApiKey, Principal
 from ..policy import Permissions, on_behalf
-from ..policy.service import load_permissions
+from ..policy.service import load_permissions, load_token_permissions, token_roles
 from ..security import SESSION_PREFIX, hash_key, session_principal_id, verify_session
 
 
@@ -30,6 +30,8 @@ class RequestContext:
     client_id: str | None
     started: float = field(default_factory=time.perf_counter)
     spans: dict = field(default_factory=dict)  # тайминги этапов запроса, мс
+    api_key: ApiKey | None = None
+    token_roles: list[str] = field(default_factory=list)  # роли, выданные токену агента администратором
 
     def span(self, name: str, since: float) -> float:
         self.spans[name] = round(self.spans.get(name, 0.0) + (time.perf_counter() - since) * 1000, 1)
@@ -45,18 +47,18 @@ def _deny(db: Session, status: int, reason: str, request: Request, **fields) -> 
 WEB_AGENT = "web-console"  # встроенный агент веб-консоли: действует от имени вошедшего пользователя
 
 
-def _authenticate(db: Session, raw: str) -> tuple[Principal | None, bool]:
-    """Возвращает (принципал, это_сессия_консоли)."""
+def _authenticate(db: Session, raw: str) -> tuple[Principal | None, bool, ApiKey | None]:
+    """Возвращает (принципал, это_сессия_консоли, API-ключ)."""
     if raw.startswith(SESSION_PREFIX):
         parsed = session_principal_id(raw)
         p = db.get(Principal, parsed[0]) if parsed else None
-        return (p if p is not None and verify_session(raw, p) else None), True
+        return (p if p is not None and verify_session(raw, p) else None), True, None
     key = db.scalar(select(ApiKey).where(ApiKey.key_hash == hash_key(raw), ApiKey.revoked.is_(False)))
     if key is None:
-        return None, False
+        return None, False, None
     key.last_used_at = datetime.now(UTC)
     db.commit()
-    return db.get(Principal, key.principal_id), False
+    return db.get(Principal, key.principal_id), False, key
 
 
 def get_context(
@@ -74,22 +76,29 @@ def get_context(
         x_api_key = authorization[7:].strip()
     if not x_api_key:
         raise _deny(db, 401, "нет API-ключа (X-API-Key) или токена сессии", request, client_id=x_client_id)
-    principal, is_session = _authenticate(db, x_api_key)
+    principal, is_session, key = _authenticate(db, x_api_key)
     if principal is None or not principal.active:
         raise _deny(db, 401, "сессия истекла или неверный/отозванный ключ" if is_session
                     else "неверный или отозванный API-ключ", request, client_id=x_client_id)
 
     agent = user = None
+    granted: list[str] = []
     if principal.kind == "agent":
-        # агент — не роль и не имеет собственных прав: права к содержимому берутся у пользователя
+        # права агента задаёт администратор ролями на токене; с X-User-ID доступ = права пользователя ∩
+        # права токена; токен без ролей — агент работает только от имени пользователя
         agent = principal.name
-        perms = Permissions(principal=principal.name, roles=[])
+        token_perms = load_token_permissions(db, principal, key) if key is not None else None
+        granted = [r.name for r in token_roles(db, key)] if key is not None else []
+        perms = token_perms or Permissions(principal=principal.name, roles=[])
         if x_on_behalf_of:
             u = db.scalar(select(Principal).where(Principal.name == x_on_behalf_of, Principal.kind == "user"))
             if u is None or not u.active:
                 raise _deny(db, 403, f"неизвестный пользователь '{x_on_behalf_of}'", request,
                             agent=agent, client_id=x_client_id)
             perms = on_behalf(agent, load_permissions(db, u))
+            if token_perms is not None:
+                perms.scope = token_perms
+                perms.roles = perms.roles + [f"token:{n}" for n in granted]
             user = u.name
     else:
         user = principal.name
@@ -99,12 +108,13 @@ def get_context(
         perms = load_permissions(db, principal)
         if is_session:
             agent = WEB_AGENT
-    ctx = RequestContext(uuid.uuid4().hex[:16], principal, principal.name, agent, user, perms, x_client_id, t0)
+    ctx = RequestContext(uuid.uuid4().hex[:16], principal, principal.name, agent, user, perms, x_client_id, t0,
+                         api_key=key, token_roles=granted)
     ctx.span("auth", t0)
     return ctx
 
 
-_READONLY_POSTS = ("/masking/test", "/masking/preview", "/sources/check", "/acl/check")
+_READONLY_POSTS = ("/masking/test", "/masking/preview", "/sources/check", "/acl/check", "/llm/test")
 
 
 def require(*actions: str):
