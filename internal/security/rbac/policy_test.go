@@ -30,8 +30,19 @@ func (s stubDocs) GetByID(_ context.Context, id string) (entity.Document, error)
 
 type stubACLs struct{ items []entity.ACLRule }
 
-func (s stubACLs) ListForSubject(context.Context, string, []string) ([]entity.ACLRule, error) {
-	return s.items, nil
+func (s stubACLs) ListForSubject(_ context.Context, userID string, roles []string) ([]entity.ACLRule, error) {
+	roleSet := make(map[string]bool, len(roles))
+	for _, r := range roles {
+		roleSet[r] = true
+	}
+	var matched []entity.ACLRule
+	for _, rule := range s.items {
+		if (rule.SubjectType == "user" && rule.SubjectID == userID) ||
+			(rule.SubjectType == "role" && roleSet[rule.SubjectID]) {
+			matched = append(matched, rule)
+		}
+	}
+	return matched, nil
 }
 
 func TestPolicy_NegativeAndIntersection(t *testing.T) {
@@ -79,5 +90,71 @@ func TestPolicy_NegativeAndIntersection(t *testing.T) {
 	}, "doc-del", "read")
 	if err != nil || delDec.Allowed {
 		t.Fatalf("soft-deleted doc must be denied, got %+v", delDec)
+	}
+}
+
+func TestPolicy_ResolveAllowedSourcesAndEdgeCases(t *testing.T) {
+	sources := stubSources{items: []entity.Source{{ID: "src-1"}, {ID: "src-2"}}}
+	docs := stubDocs{items: []entity.Document{
+		{ID: "d1", SourceID: "src-1", OwnerID: "u-owner"},
+		{ID: "d2", SourceID: "src-2", OwnerID: "u-other"},
+	}}
+	acls := stubACLs{items: []entity.ACLRule{
+		{SubjectType: "role", SubjectID: "reader", ResourceType: "source", ResourceID: "src-1", Actions: []string{"search", "read"}, Effect: "allow"},
+		{SubjectType: "role", SubjectID: "reader", ResourceType: "source", ResourceID: "src-2", Actions: []string{"search", "read"}, Effect: "allow"},
+		{SubjectType: "user", SubjectID: "u-bob", ResourceType: "source", ResourceID: "src-2", Actions: []string{"search"}, Effect: "deny"},
+	}}
+	eng := rbac.NewEngine(sources, docs, acls)
+
+	// Inactive user -> nil sources, deny docs
+	if res, err := eng.ResolveAllowedSources(context.Background(), entity.ActingUser{UserID: "u-bob", IsActive: false}, "search"); err != nil || len(res) != 0 {
+		t.Fatalf("inactive user must see 0 sources, got %v err=%v", res, err)
+	}
+	if dec, err := eng.ResolveAllowedDocuments(context.Background(), entity.ActingUser{IsActive: true}, nil, "search"); err != nil || dec.Allowed || dec.DenyReason != "inactive_or_anonymous" {
+		t.Fatalf("anonymous must be denied, got %+v err=%v", dec, err)
+	}
+	if dec, err := eng.CheckDocumentAccess(context.Background(), entity.ActingUser{IsActive: false}, "d1", "read"); err != nil || dec.Allowed {
+		t.Fatalf("inactive user CheckDocumentAccess must deny, got %+v", dec)
+	}
+
+	// security_officer isolated on content actions, allowed on non-content actions
+	secActor := entity.ActingUser{UserID: "u-sec", Roles: []string{"security_officer"}, IsActive: true}
+	if res, err := eng.ResolveAllowedSources(context.Background(), secActor, "read"); err != nil || len(res) != 0 {
+		t.Fatalf("security_officer must be isolated on read sources, got %v", res)
+	}
+	if dec, err := eng.CheckDocumentAccess(context.Background(), secActor, "d1", "read"); err != nil || !dec.AdminIsolated {
+		t.Fatalf("security_officer CheckDocumentAccess read must isolate, got %+v", dec)
+	}
+
+	// Reader + AgentScope intersection on ResolveAllowedSources
+	allowedSrc, err := eng.ResolveAllowedSources(context.Background(), entity.ActingUser{
+		UserID: "u-bob", Roles: []string{"reader"}, IsActive: true,
+		AuthType: entity.AuthTypeAPIKey, AgentSourceIDs: []string{"src-1", "src-2"},
+	}, "search")
+	if err != nil || len(allowedSrc) != 1 || allowedSrc[0] != "src-1" {
+		t.Fatalf("expected only [src-1] due to explicit source deny, got %v err=%v", allowedSrc, err)
+	}
+
+	// Source filter + deny-by-default for role-less user
+	noneDec, err := eng.ResolveAllowedDocuments(context.Background(), entity.ActingUser{
+		UserID: "u-nobody", Roles: nil, IsActive: true,
+	}, []string{"src-1"}, "search")
+	if err != nil || noneDec.Allowed || noneDec.DenyReason != "rbac_no_permitted_documents" {
+		t.Fatalf("expected deny-by-default, got %+v err=%v", noneDec, err)
+	}
+
+	// Knowledge owner can access own document without explicit ACL, and AgentScope blocks out-of-scope doc
+	ownDec, err := eng.CheckDocumentAccess(context.Background(), entity.ActingUser{
+		UserID: "u-owner", Roles: []string{"knowledge_owner"}, IsActive: true,
+	}, "d1", "read")
+	if err != nil || !ownDec.Allowed {
+		t.Fatalf("owner should read own document, got %+v err=%v", ownDec, err)
+	}
+	scopeDenied, err := eng.CheckDocumentAccess(context.Background(), entity.ActingUser{
+		UserID: "u-owner", Roles: []string{"knowledge_owner"}, IsActive: true,
+		AuthType: entity.AuthTypeAPIKey, AgentSourceIDs: []string{"src-2"},
+	}, "d1", "read")
+	if err != nil || scopeDenied.Allowed || scopeDenied.DenyReason != "agent_scope_denied" {
+		t.Fatalf("expected agent_scope_denied, got %+v err=%v", scopeDenied, err)
 	}
 }

@@ -17,10 +17,14 @@ type AuditRecorder interface {
 
 // MonitoringRepository serves dashboard KPIs, latencies, topics, dead knowledge, and denied demand.
 type MonitoringRepository interface {
-	GetDashboardSummary(ctx context.Context, hours int) (map[string]any, error)
+	GetDashboardSummary(ctx context.Context, hours int) (entity.DashboardSummary, error)
 	ListAuditRecords(ctx context.Context, limit, offset int) ([]entity.AuditRecord, error)
-	GetAuditDetail(ctx context.Context, id string) (map[string]any, error)
-	GetDeniedDemand(ctx context.Context, hours, limit int) ([]map[string]any, error)
+	GetAuditDetail(ctx context.Context, id string) (entity.AuditDetail, error)
+	GetDocumentStats(ctx context.Context, hours, limit int) ([]entity.DocumentStatItem, error)
+	GetTopics(ctx context.Context, hours, limit int) ([]entity.TopicStatItem, error)
+	GetDeadKnowledge(ctx context.Context, days, limit int) ([]entity.DeadKnowledgeItem, error)
+	GetKnowledgeGaps(ctx context.Context, hours, limit int) ([]entity.KnowledgeGapItem, error)
+	GetDeniedDemand(ctx context.Context, hours, limit int) ([]entity.DeniedDemandItem, error)
 }
 
 // SyncScheduler triggers manual and cron-based source synchronization.

@@ -66,6 +66,9 @@ func (m *memDocRepo) SoftDeleteMissing(_ context.Context, _ string, _ []string, 
 }
 func (m *memDocRepo) Restore(_ context.Context, _ string) error               { return nil }
 func (m *memDocRepo) PurgeExpired(_ context.Context) (entity.PurgeResult, error) { return entity.PurgeResult{}, nil }
+func (m *memDocRepo) GetChunksByDocument(_ context.Context, _ string) ([]entity.Chunk, error) { return nil, nil }
+func (m *memDocRepo) GetGraphByDocument(_ context.Context, _ string) (entity.GraphSubgraph, error) { return entity.GraphSubgraph{}, nil }
+func (m *memDocRepo) ListEntities(_ context.Context, _ []string, _ string, _ int) ([]entity.GraphNode, error) { return nil, nil }
 
 func (m *memDocRepo) SaveParsedVersionTx(_ context.Context, doc entity.Document, ver entity.DocumentVersion, _ entity.ParsedDocument) (entity.Document, error) {
 	if doc.ID == "" {

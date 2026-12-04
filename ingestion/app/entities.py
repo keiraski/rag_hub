@@ -54,19 +54,19 @@ def abbr_align(long_form: str, short_form: str) -> str | None:
     short_clean = re.sub(r"[^A-Za-zА-Яа-яЁё0-9]", "", short_form).upper()
     if len(short_clean) < 2:
         return None
-    words = [w for w in re.split(r"[\s\-]+", long_form.strip()) if w]
-    if len(words) < len(short_clean):
+    spans = list(re.finditer(r"[^\s\-]+", long_form))
+    if len(spans) < len(short_clean):
         return None
 
-    candidate = words[-len(short_clean) :]
-    initials = "".join(w[0].upper() for w in candidate if w)
+    candidate = spans[-len(short_clean) :]
+    initials = "".join(m.group(0)[0].upper() for m in candidate)
     if initials == short_clean:
-        return " ".join(candidate)
+        return long_form[candidate[0].start() : candidate[-1].end()].strip()
 
     # Fallback: allow a wider window of up to 2x words (e.g. skipped prepositions)
-    window = words[-(min(len(words), len(short_clean) * 2)) :]
-    if _subsequence_initials_match(window, short_clean):
-        return " ".join(window)
+    window = spans[-(min(len(spans), len(short_clean) * 2)) :]
+    if _subsequence_initials_match([m.group(0) for m in window], short_clean):
+        return long_form[window[0].start() : window[-1].end()].strip()
     return None
 
 

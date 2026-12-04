@@ -15,12 +15,13 @@ FROM alpine:3.20
 RUN addgroup -g 10001 -S appgroup \
     && adduser -u 10001 -S appuser -G appgroup \
     && apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /app/certs \
+    && mkdir -p /app/certs /app/demo_data \
     && chown -R appuser:appgroup /app
 
 WORKDIR /app
 COPY --from=go-builder /out/rag-hub /app/rag-hub
 COPY --chown=appuser:appgroup certs/russian_trusted_root_ca.pem /app/certs/russian_trusted_root_ca.pem
+COPY --chown=appuser:appgroup demo_data /app/demo_data
 
 USER 10001:10001
 EXPOSE 8080

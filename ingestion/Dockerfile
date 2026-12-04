@@ -15,7 +15,7 @@ COPY ingestion/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 RUN if [ "$PRELOAD_LOCAL_MODEL" = "true" ]; then \
-        python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='intfloat/multilingual-e5-small', cache_dir='/app/models')"; \
+        python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', cache_dir='/app/models')"; \
         chown -R appuser:appgroup /app/models; \
     fi
 

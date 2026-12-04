@@ -98,6 +98,9 @@ func (d *stubDocRepo) PurgeExpired(_ context.Context) (entity.PurgeResult, error
 	d.purged = true
 	return entity.PurgeResult{PurgedDocuments: 2, PrunedEntities: 3, PrunedACLs: 1}, nil
 }
+func (d *stubDocRepo) GetChunksByDocument(_ context.Context, _ string) ([]entity.Chunk, error) { return nil, nil }
+func (d *stubDocRepo) GetGraphByDocument(_ context.Context, _ string) (entity.GraphSubgraph, error) { return entity.GraphSubgraph{}, nil }
+func (d *stubDocRepo) ListEntities(_ context.Context, _ []string, _ string, _ int) ([]entity.GraphNode, error) { return nil, nil }
 
 func TestSyncManagerAndRetentionRunner(t *testing.T) {
 	dir := t.TempDir()

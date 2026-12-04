@@ -123,7 +123,16 @@ func replaceChunksAndGraph(ctx context.Context, tx pgx.Tx, doc entity.Document, 
 	if err := persistGraphEntities(ctx, tx, doc, verID, parsed, chunkIDs); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `DELETE FROM entities e WHERE NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.id)`)
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM entities e
+		WHERE e.alias_of IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.alias_of)`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		DELETE FROM entities e
+		WHERE e.alias_of IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.id)`)
 	return err
 }
 

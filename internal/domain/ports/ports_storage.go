@@ -58,6 +58,9 @@ type DocumentRepository interface {
 	SoftDeleteMissing(ctx context.Context, sourceID string, activeExternalIDs []string, retentionDays int) (int, error)
 	Restore(ctx context.Context, docID string) error
 	PurgeExpired(ctx context.Context) (entity.PurgeResult, error)
+	GetChunksByDocument(ctx context.Context, docID string) ([]entity.Chunk, error)
+	GetGraphByDocument(ctx context.Context, docID string) (entity.GraphSubgraph, error)
+	ListEntities(ctx context.Context, allowedDocIDs []string, query string, limit int) ([]entity.GraphNode, error)
 }
 
 // ACLRepository manages 2-level RBAC rules.

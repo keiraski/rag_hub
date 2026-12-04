@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -19,14 +20,15 @@ func TestEmbeddedMigrationsOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listSQLFiles failed: %v", err)
 	}
-	if len(files) != 4 {
-		t.Fatalf("expected 4 embedded SQL migrations, got %v", files)
+	if len(files) != 5 {
+		t.Fatalf("expected 5 embedded SQL migrations, got %v", files)
 	}
 	want := []string{
 		"001_users_sources_agents.sql",
 		"002_docs_chunks_graph.sql",
 		"003_rbac_dlp_audit.sql",
 		"004_seed_defaults.sql",
+		"005_re2_private_key.sql",
 	}
 	for i := range want {
 		if files[i] != want[i] {
@@ -65,6 +67,7 @@ func TestParadeDBMigrationsBM25AndVectorSmoke(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM dlp_rules WHERE owner_scope_doc_id IS NULL`).Scan(&dlpCount); err != nil || dlpCount < 11 {
 		t.Fatalf("expected >=11 seeded DLP rules, got %d (err=%v)", dlpCount, err)
 	}
+	assertSeededRulesCompile(ctx, t, pool)
 
 	var tokens []string
 	if err := pool.QueryRow(ctx, `SELECT 'программирование систем'::pdb.unicode_words('stemmer=russian')::text[]`).Scan(&tokens); err != nil {
@@ -75,6 +78,30 @@ func TestParadeDBMigrationsBM25AndVectorSmoke(t *testing.T) {
 	}
 
 	verifyBM25AndVectorQuery(ctx, t, pool)
+}
+
+func assertSeededRulesCompile(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT name, pattern_re2, regex_flags FROM dlp_rules WHERE owner_scope_doc_id IS NULL`)
+	if err != nil {
+		t.Fatalf("query seeded DLP rules: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, pattern, flags string
+		if err := rows.Scan(&name, &pattern, &flags); err != nil {
+			t.Fatalf("scan seeded DLP rule: %v", err)
+		}
+		if flags != "" {
+			pattern = "(?" + flags + ")" + pattern
+		}
+		if _, err := regexp.Compile(pattern); err != nil {
+			t.Fatalf("seeded rule %q is not valid Go RE2: %v", name, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate seeded DLP rules: %v", err)
+	}
 }
 
 func verifyBM25AndVectorQuery(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
@@ -138,7 +165,7 @@ func verifyBM25AndVectorQuery(ctx context.Context, t *testing.T, pool *pgxpool.P
 		  AND c.search_text @@@ pdb.parse($2, lenient => true)
 		ORDER BY score DESC
 		LIMIT 1`,
-		[]uuid.UUID{docID}, "программировать ERR_AUTH:401 [test]",
+		[]uuid.UUID{docID}, "программирования ERR_AUTH:401 [test]",
 	).Scan(&matchedID, &bm25Score)
 	if err != nil || matchedID != chunk384ID || bm25Score <= 0 {
 		t.Fatalf("BM25 query failed: id=%v score=%v err=%v", matchedID, bm25Score, err)

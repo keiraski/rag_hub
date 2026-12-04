@@ -110,9 +110,19 @@ func (s *JWTService) Verify(ctx context.Context, token string) (entity.ActingUse
 			return entity.ActingUser{}, "", ErrRevokedToken
 		}
 	}
+	roles := claims.Roles
+	if lookup, ok := s.sessions.(interface {
+		GetByID(context.Context, string) (entity.User, error)
+	}); ok {
+		user, err := lookup.GetByID(ctx, claims.Sub)
+		if err != nil || !user.IsActive {
+			return entity.ActingUser{}, "", ErrInvalidToken
+		}
+		roles = user.Roles
+	}
 	return entity.ActingUser{
 		UserID:   claims.Sub,
-		Roles:    claims.Roles,
+		Roles:    roles,
 		IsActive: true,
 		AuthType: entity.AuthTypeJWT,
 	}, claims.JTI, nil

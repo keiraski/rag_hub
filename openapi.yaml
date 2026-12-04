@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: RAG Hub API
+  version: 1.0.0
+  description: Zero-Trust knowledge middleware with Tri-Hybrid retrieval (BM25 + pgvector + Provenance Graph), RBAC pre-filtering, on-the-fly RE2 DLP, Traffic-Light security monitoring, and MCP Streamable HTTP transport.
+servers:
+  - url: http://127.0.0.1:8080
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    ActingUserHeader:
+      type: apiKey
+      in: header
+      name: X-User-ID
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string }
+        message: { type: string }
+    RetrieveRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string }
+        source_ids: { type: array, items: { type: string, format: uuid } }
+        top_k: { type: integer, minimum: 1, maximum: 50 }
+        use_graph: { type: boolean }
+    AnswerRequest:
+      type: object
+      required: [query]
+      properties:
+        query: { type: string }
+        source_ids: { type: array, items: { type: string, format: uuid } }
+        top_k: { type: integer, minimum: 1, maximum: 50 }
+        use_graph: { type: boolean }
+        max_tokens: { type: integer, minimum: 1, maximum: 4096 }
+        temperature: { type: number, minimum: 0, maximum: 1 }
+    GraphExploreRequest:
+      type: object
+      properties:
+        entity_name: { type: string }
+        document_id: { type: string, format: uuid }
+        hops: { type: integer, minimum: 1, maximum: 2 }
+    FeedbackRequest:
+      type: object
+      required: [request_id, feedback]
+      properties:
+        request_id: { type: string, format: uuid }
+        feedback: { type: string, enum: [helpful, unhelpful] }
+        comment: { type: string }
+paths:
+  /health:
+    get:
+      summary: Service and database health check
+      responses:
+        "200": { description: Healthy }
+  /metrics:
+    get:
+      summary: Prometheus metrics endpoint
+      responses:
+        "200": { description: Prometheus exposition text }
+  /mcp:
+    post:
+      summary: MCP Streamable HTTP JSON-RPC 2.0 endpoint
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      responses:
+        "200": { description: JSON-RPC 2.0 result or error }
+        "202": { description: Notification accepted }
+        "405": { description: Method not allowed for non-POST requests }
+  /v1/auth/login:
+    post:
+      summary: Authenticate user with email and password
+      responses:
+        "200": { description: JWT token and user profile }
+  /v1/auth/logout:
+    post:
+      summary: Revoke current JWT session
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Session revoked }
+  /v1/auth/me:
+    get:
+      summary: Current authenticated principal
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: ActingUser identity and roles }
+  /v1/retrieve:
+    post:
+      summary: Tri-Hybrid retrieval with RBAC pre-filtering and on-the-fly DLP
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RetrieveRequest" }
+      responses:
+        "200": { description: DLP-masked retrieval hits and provenance graph }
+        "403": { description: Admin content isolation or inactive principal }
+  /v1/answer:
+    post:
+      summary: Grounded answer synthesis over DLP-masked retrieval hits with extractive fallback
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AnswerRequest" }
+      responses:
+        "200": { description: Answer with citations and token telemetry }
+  /v1/graph/explore:
+    post:
+      summary: Provenance-ACL-filtered 1-2 hop entity graph exploration
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GraphExploreRequest" }
+      responses:
+        "200": { description: ACL-filtered subgraph }
+  /v1/feedback:
+    post:
+      summary: Record helpful or unhelpful feedback on a request
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FeedbackRequest" }
+      responses:
+        "200": { description: Feedback recorded }
+  /v1/sources:
+    get:
+      summary: List sources permitted by UserPermissions intersect AgentScope
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      responses:
+        "200": { description: Permitted sources metadata }
+  /v1/documents:
+    get:
+      summary: List active documents metadata
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Document metadata items }
+  /v1/documents/trash:
+    get:
+      summary: List soft-deleted documents in 30-day retention trash
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Deleted document metadata items }
+  /v1/documents/upload:
+    post:
+      summary: Upload and ingest a document
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Document ingested and indexed }
+  /v1/documents/{id}:
+    get:
+      summary: Read DLP-masked document, historical version, or physical page
+      security:
+        - ApiKeyAuth: []
+          ActingUserHeader: []
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: version
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200": { description: Masked document content }
+    delete:
+      summary: Soft-delete document with 30-day retention
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Document soft-deleted }
+  /v1/documents/{id}/versions:
+    get:
+      summary: List document versions
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Version history }
+  /v1/documents/{id}/chunks:
+    get:
+      summary: List DLP-masked chunks for document
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Masked chunks }
+  /v1/documents/{id}/graph:
+    get:
+      summary: Get provenance entity graph for document
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Document entity subgraph }
+  /v1/documents/{id}/flags:
+    patch:
+      summary: Update document sensitivity flags
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Updated flags }
+  /v1/documents/{id}/restore:
+    post:
+      summary: Restore soft-deleted document from trash
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Document restored }
+  /v1/entities:
+    get:
+      summary: List entities visible in permitted documents
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Visible entity nodes }
+  /v1/admin/users:
+    get:
+      summary: List users
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: User list }
+    post:
+      summary: Create user
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: User created }
+  /v1/admin/users/{id}:
+    patch:
+      summary: Update user status or profile
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: User updated }
+  /v1/admin/users/{id}/roles:
+    put:
+      summary: Replace user roles
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Roles updated }
+  /v1/admin/roles:
+    get:
+      summary: List roles
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Role list }
+    post:
+      summary: Create custom role
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Role created }
+  /v1/admin/agents:
+    get:
+      summary: List agents
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Agent list }
+    post:
+      summary: Create agent and issue one-time API key
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Agent created }
+  /v1/admin/agents/{id}:
+    patch:
+      summary: Update agent scope or active status
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Agent updated }
+    delete:
+      summary: Delete agent
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Agent deleted }
+  /v1/admin/agents/{id}/rotate-key:
+    post:
+      summary: Rotate agent API key
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: New one-time API key }
+  /v1/admin/sources:
+    get:
+      summary: List active sources for administrators
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Source list without encrypted secrets }
+    post:
+      summary: Create data source
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Source created }
+  /v1/admin/sources/{id}:
+    get:
+      summary: Get source metadata
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Source metadata }
+    patch:
+      summary: Update source name, schedule, or encrypted config
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Source updated }
+    delete:
+      summary: Soft-delete source and cascade to documents
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Source soft-deleted }
+  /v1/admin/sources/browse:
+    post:
+      summary: Browse remote folders, repositories, or branches
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Remote resources }
+  /v1/admin/sources/test:
+    post:
+      summary: Test unsaved source connection configuration
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Connection info }
+  /v1/admin/sources/{id}/test:
+    post:
+      summary: Test saved source connection
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Connection info }
+  /v1/admin/sources/{id}/sync:
+    post:
+      summary: Trigger immediate source synchronization
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Sync completed }
+        "409": { description: Sync already running }
+  /v1/admin/demo-seed:
+    post:
+      summary: Seed and synchronize built-in offline demo corpus
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Demo corpus seeded }
+  /v1/acl/matrix:
+    get:
+      summary: View RBAC access matrix
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: RBAC matrix }
+  /v1/acl/rules:
+    get:
+      summary: List ACL rules
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: ACL rules }
+    post:
+      summary: Create ACL rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: ACL rule created }
+  /v1/acl/rules/{id}:
+    patch:
+      summary: Update ACL rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: ACL rule updated }
+    delete:
+      summary: Delete ACL rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: ACL rule deleted }
+  /v1/acl/check:
+    post:
+      summary: Simulate RBAC check for user/agent
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Access decision }
+  /v1/dlp/rules:
+    get:
+      summary: List DLP RE2 rules
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: DLP rules }
+    post:
+      summary: Create DLP RE2 rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: DLP rule created }
+  /v1/dlp/rules/{id}:
+    patch:
+      summary: Update DLP RE2 rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: DLP rule updated }
+    delete:
+      summary: Delete DLP RE2 rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: DLP rule deleted }
+  /v1/dlp/stats:
+    get:
+      summary: DLP match counts per rule
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: DLP stats }
+  /v1/dlp/test:
+    post:
+      summary: Stateless RE2 DLP tester and linter
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Sanitized sample and linter warnings }
+  /v1/security/report:
+    get:
+      summary: Traffic-Light security report
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Traffic-Light summary }
+  /v1/security/alerts:
+    get:
+      summary: List security alerts
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Alert list }
+  /v1/security/alerts/{id}:
+    patch:
+      summary: Update security alert status
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Alert updated }
+  /v1/security/flag-requests:
+    get:
+      summary: List flag requests
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Flag requests }
+    post:
+      summary: Create flag request for document owner
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Flag request created }
+  /v1/security/flag-requests/{id}:
+    patch:
+      summary: Approve or reject flag request as document owner
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Flag request resolved }
+  /v1/security/denied-demand:
+    get:
+      summary: Top denied documents demand (security_officer only)
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Denied demand items }
+  /v1/monitoring/dashboard:
+    get:
+      summary: Aggregated KPIs, latencies, corpus, and alerts
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Dashboard summary }
+  /v1/monitoring/audit:
+    get:
+      summary: List sanitized audit requests
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Audit records }
+  /v1/monitoring/audit/{id}:
+    get:
+      summary: Audit request waterfall detail
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Audit detail }
+  /v1/monitoring/documents/stats:
+    get:
+      summary: Permitted document retrieval statistics
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Document stats }
+  /v1/monitoring/topics:
+    get:
+      summary: Popular retrieved entities and tags
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Topic stats }
+  /v1/monitoring/dead-knowledge:
+    get:
+      summary: Active documents with zero permitted hits
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Dead knowledge items }
+  /v1/monitoring/knowledge-gaps:
+    get:
+      summary: Low-score or no-answer redacted queries
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Knowledge gap items }
+  /v1/monitoring/stream:
+    get:
+      summary: Live SSE audit and security alert stream
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: text/event-stream feed }

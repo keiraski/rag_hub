@@ -191,7 +191,16 @@ func (r *DocumentRepo) PurgeExpired(ctx context.Context) (entity.PurgeResult, er
 	}
 	res.PurgedSources = int(tagSrc.RowsAffected())
 
-	tagEnt, err := tx.Exec(ctx, `DELETE FROM entities e WHERE NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.id)`)
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM entities e
+		WHERE e.alias_of IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.alias_of)`); err != nil {
+		return res, fmt.Errorf("postgres.PurgeExpired alias entities: %w", err)
+	}
+	tagEnt, err := tx.Exec(ctx, `
+		DELETE FROM entities e
+		WHERE e.alias_of IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM entity_mentions em WHERE em.entity_id = e.id)`)
 	if err != nil {
 		return res, fmt.Errorf("postgres.PurgeExpired entities: %w", err)
 	}

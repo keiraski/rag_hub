@@ -7,8 +7,8 @@ import os
 import anyio
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
+from app import embeddings
 from app.chunker import chunk_pages
-from app.embeddings import current_provider_info, embed_texts
 from app.entities import analyze_query, extract_entities_and_edges
 from app.parsers import parse_document
 from app.schemas import (
@@ -31,7 +31,7 @@ app = FastAPI(title="RAG Hub Ingestion Worker", version="0.2.0")
 @app.get("/health")
 def health() -> dict[str, object]:
     """Return readiness metadata and active embedding profile."""
-    provider, model, dim = current_provider_info()
+    provider, model, dim = embeddings.current_provider_info()
     return {
         "status": "ok",
         "service": "ingestion-worker",
@@ -87,7 +87,7 @@ async def parse_endpoint(
 async def embed_endpoint(req: EmbedRequest) -> EmbedResponse:
     """Compute embeddings for chunks or search queries."""
     try:
-        vectors, provider, model, dim = await anyio.to_thread.run_sync(embed_texts, req.texts, req.purpose)
+        vectors, provider, model, dim = await anyio.to_thread.run_sync(embeddings.embed_texts, req.texts, req.purpose)
     except Exception as exc:
         logger.warning("embedding failed: %s", exc)
         raise HTTPException(status_code=503, detail=f"embedding provider unavailable: {exc}") from exc

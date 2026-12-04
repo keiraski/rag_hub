@@ -12,3 +12,6 @@ __pycache__/
 .pytest_cache/
 postgres_data/
 pgdata/
+.venv
+.agents
+presentation

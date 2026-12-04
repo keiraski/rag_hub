@@ -551,7 +551,7 @@ CREATE TABLE config_audit_logs (
 | `FIN_CARD` | Номер банковской карты | `\b(?:\d[ -]?){12,18}\d\b` | `mask_tail` (хвост 4 цифры) | `red` |
 | `SECRETS_JWT` | JWT-токен | `\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*\b` | `label` (`[JWT_TOKEN]`) | `red` |
 | `SECRETS_API_KEY` | API-ключи / токены | `\b(?:sk-(?:proj-\|ant-\|svcacct-)?[A-Za-z0-9_-]{20,}\|gh[pou]_[A-Za-z0-9]{36}\|github_pat_[A-Za-z0-9_]{40,}\|AKIA[0-9A-Z]{16})\b` | `label` (`[API_KEY]`) | `red` |
-| `SECRETS_PRIV_KEY` | Приватные ключи | `-----BEGIN (?:RSA \|EC \|DSA \|OPENSSH \|ENCRYPTED )?PRIVATE KEY-----[\s\S]{0,8192}?(?:-----END [A-Z ]+PRIVATE KEY-----\|$)` | `label` (`[PRIVATE_KEY]`) | `red` |
+| `SECRETS_PRIV_KEY` | Приватные ключи | `-----BEGIN (?:RSA \|EC \|DSA \|OPENSSH \|ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]+PRIVATE KEY-----\|$)` | `label` (`[PRIVATE_KEY]`) | `red` |
 | `NET_IP` | IPv4-адреса | `\b(?:(?:25[0-5]\|2[0-4]\d\|1\d\d\|[1-9]?\d)\.){3}(?:25[0-5]\|2[0-4]\d\|1\d\d\|[1-9]?\d)\b` | `label` (`[IP_ADDRESS]`) | `orange` |
 | `URL_TOKEN` | Ссылки с токенами | `(?i)\b(?:token\|api_key\|secret\|password\|access_token)=[^&\s)"'<>]+` | `label` (`[URL_SECRET_REDACTED]`) | `red` |
 

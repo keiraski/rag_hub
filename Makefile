@@ -23,8 +23,10 @@ test-go:
 test-py:
 	@if [ -d ingestion/.venv ]; then \
 		cd ingestion && .venv/bin/pytest -q; \
-	else \
+	elif command -v pytest >/dev/null 2>&1; then \
 		cd ingestion && pytest -q; \
+	else \
+		docker compose run --rm --no-deps -v "$(CURDIR)/ingestion:/work" -w /work -e PYTHONPATH=/work ingestion-worker pytest -q -o cache_dir=/tmp/pytest_cache; \
 	fi
 
 test-db:

@@ -22,7 +22,7 @@ def current_provider_info() -> tuple[str, str, int]:
         model = os.getenv("OPENAI_EMBED_MODEL", "nomic-embed-text").strip()
         dim = int(os.getenv("OPENAI_EMBED_DIM", "768"))
         return "openai_compat", model, dim
-    model = os.getenv("LOCAL_EMBEDDING_MODEL", "intfloat/multilingual-e5-small").strip()
+    model = os.getenv("LOCAL_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2").strip()
     return "local", model, 384
 
 
@@ -50,8 +50,10 @@ def _load_fastembed_model(model_name: str):
 
 
 def _embed_local_fastembed(texts: list[str], model_name: str, purpose: str) -> list[list[float]]:
-    prefix = "query: " if purpose == "query" else "passage: "
-    formatted = [t if t.startswith(("query: ", "passage: ")) else prefix + t for t in texts]
+    formatted = texts
+    if "e5" in model_name.lower():
+        prefix = "query: " if purpose == "query" else "passage: "
+        formatted = [t if t.startswith(("query: ", "passage: ")) else prefix + t for t in texts]
     embedder = _load_fastembed_model(model_name)
     return [vec.tolist() for vec in embedder.embed(formatted)]
 

@@ -79,10 +79,14 @@ func (r *SourceRepo) Create(ctx context.Context, src entity.Source) (entity.Sour
 	if src.SyncSchedule != "" {
 		sched = &src.SyncSchedule
 	}
+	cfgEnc := src.ConfigEncrypted
+	if cfgEnc == nil {
+		cfgEnc = []byte{}
+	}
 	_, err := r.pool.Exec(ctx, `
 		INSERT INTO sources (id, name, source_type, config_encrypted, sync_schedule, created_by)
 		VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid)`,
-		src.ID, src.Name, string(src.Type), src.ConfigEncrypted, sched, createdBy)
+		src.ID, src.Name, string(src.Type), cfgEnc, sched, createdBy)
 	if err != nil {
 		return entity.Source{}, fmt.Errorf("postgres.SourceRepo.Create: %w", err)
 	}
@@ -94,13 +98,23 @@ func (r *SourceRepo) Update(ctx context.Context, src entity.Source) error {
 	if src.SyncSchedule != "" {
 		sched = &src.SyncSchedule
 	}
-	_, err := r.pool.Exec(ctx, `
+	var cfgEnc []byte
+	if len(src.ConfigEncrypted) > 0 {
+		cfgEnc = src.ConfigEncrypted
+	}
+	tag, err := r.pool.Exec(ctx, `
 		UPDATE sources
-		SET name = $2, config_encrypted = $3, sync_schedule = $4, updated_at = now()
+		SET name = $2,
+		    config_encrypted = COALESCE($3, config_encrypted),
+		    sync_schedule = $4,
+		    updated_at = now()
 		WHERE id = $1::uuid AND deleted_at IS NULL`,
-		src.ID, src.Name, src.ConfigEncrypted, sched)
+		src.ID, src.Name, cfgEnc, sched)
 	if err != nil {
 		return fmt.Errorf("postgres.SourceRepo.Update: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("postgres.SourceRepo.Update: %w", pgx.ErrNoRows)
 	}
 	return nil
 }

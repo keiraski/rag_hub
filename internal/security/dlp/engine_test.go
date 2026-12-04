@@ -121,3 +121,68 @@ func TestLinterPromptGuardAndTestSample(t *testing.T) {
 		t.Fatalf("unexpected TestSample result: %+v err=%v", testRes, err)
 	}
 }
+
+func TestDLP_CoverageAndEdgeCases(t *testing.T) {
+	eng := dlp.NewEngine("")
+
+	// Empty / invalid / missing word boundary / zero-length / high-coverage lints
+	if w := eng.LintPattern("  ", ""); len(w) == 0 || w[0].Code != "empty_pattern" {
+		t.Fatalf("expected empty_pattern, got %+v", w)
+	}
+	if w := eng.LintPattern("[unclosed", ""); len(w) == 0 || w[0].Code != "invalid_re2" {
+		t.Fatalf("expected invalid_re2, got %+v", w)
+	}
+	if w := eng.LintPattern(`\d{1,4}`, "ab 12"); len(w) == 0 || w[0].Code != "missing_word_boundary" {
+		t.Fatalf("expected missing_word_boundary, got %+v", w)
+	}
+	if w := eng.LintPattern(`a?`, "bbb"); len(w) == 0 || w[0].Code != "zero_length_match" {
+		t.Fatalf("expected zero_length_match, got %+v", w)
+	}
+	if w := eng.LintPattern(`\bsecret\b`, "secret secret"); len(w) == 0 || w[0].Code != "high_coverage" {
+		t.Fatalf("expected high_coverage, got %+v", w)
+	}
+	if w := eng.LintPattern(`\bTOK-\d{6}\b`, "prefix TOK-123456 suffix with plenty of surrounding prose"); len(w) != 0 {
+		t.Fatalf("expected clean lint, got %+v", w)
+	}
+
+	// TestSample with invalid RE2 returns Valid=false without error
+	badSample, err := eng.TestSample("abc", entity.DLPRule{PatternRE2: "("})
+	if err != nil || badSample.Valid || badSample.Error == "" {
+		t.Fatalf("expected invalid regex diagnostic, got %+v err=%v", badSample, err)
+	}
+
+	// Overlapping rules + doc-scoped rules + SanitizeQuery (excludes doc-scoped)
+	rules := []entity.DLPRule{
+		{ID: "disabled", Name: "Disabled", FlagCode: "X", PatternRE2: `abc`, IsEnabled: false},
+		{ID: "doc-only", Name: "DocScoped", FlagCode: "CUSTOM", PatternRE2: `INTERNAL-\d+`, Action: entity.DLPActionLabel, LabelText: "[INT]", OwnerScopeDocID: "doc-1", IsEnabled: true, Priority: 50},
+		{ID: "short", Name: "Short", FlagCode: "S1", PatternRE2: `token`, Action: entity.DLPActionLabel, LabelText: "[S]", IsGlobalSafetyNet: true, IsEnabled: true, Priority: 20},
+		{ID: "long", Name: "Long", FlagCode: "S2", PatternRE2: `token=secret123`, Action: entity.DLPActionMaskTail, IsGlobalSafetyNet: true, IsEnabled: true, Priority: 20, RegexFlags: "i"},
+	}
+	qRes, err := eng.SanitizeQuery(context.Background(), "find TOKEN=secret123 and INTERNAL-9", rules)
+	if err != nil {
+		t.Fatalf("SanitizeQuery failed: %v", err)
+	}
+	if strings.Contains(qRes.SanitizedText, "secret123") || !strings.Contains(qRes.SanitizedText, "INTERNAL-9") {
+		t.Fatalf("SanitizeQuery unexpected output: %q", qRes.SanitizedText)
+	}
+
+	// Short mask_tail (<=4 chars) and SNILS/Luhn/INN negative checks
+	shortMask, _ := eng.Sanitize(context.Background(), "pin 123", "doc-1", []string{"PIN"}, []entity.DLPRule{
+		{ID: "pin", FlagCode: "PIN", PatternRE2: `\b123\b`, Action: entity.DLPActionMaskTail, IsEnabled: true},
+	})
+	if shortMask.SanitizedText != "pin ***" {
+		t.Fatalf("expected full mask for <=4 chars, got %q", shortMask.SanitizedText)
+	}
+	if dlp.ValidateSNILS("123") || dlp.ValidateSNILS("11223344500") || !dlp.ValidateSNILS("00100199800") {
+		t.Fatal("unexpected SNILS validation result")
+	}
+	if !dlp.ValidateINN("500100732259") || dlp.ValidateINN("12345") {
+		t.Fatal("unexpected 12-digit / invalid-length INN validation result")
+	}
+	if dlp.ValidateLuhn("123") || dlp.ValidateLuhn("4276123456789012") {
+		t.Fatal("unexpected Luhn validation result")
+	}
+	if inj := eng.DetectInjection(""); len(inj) != 0 {
+		t.Fatalf("expected 0 injection matches on empty query, got %+v", inj)
+	}
+}
